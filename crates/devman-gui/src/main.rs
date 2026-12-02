@@ -36,6 +36,9 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([960.0, 600.0]).with_title("devman"),
+        // Windows Sandbox / VMs often lack OpenGL 2.0 but have DirectX (WARP),
+        // so use wgpu (DX12 with GL fallback) on Windows.
+        renderer: if cfg!(windows) { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow },
         ..Default::default()
     };
     eframe::run_native("devman", options, Box::new(move |_cc| Ok(Box::new(app::App::new(bridge, runner, env)))))
