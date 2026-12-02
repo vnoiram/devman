@@ -6,3 +6,10 @@ license.workspace = true
 description = "Core logic for devman: Android SDK detection, AVD parsing, adb/emulator wrappers"
 
 [dependencies]
+ureq = "2"
+sha1 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+serde_json = "1"
+flate2 = "1"
+tar = "0.4"

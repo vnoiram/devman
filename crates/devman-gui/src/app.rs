@@ -1,4 +1,6 @@
-use crate::worker::{spawn, Cmd, Event};
+use crate::worker::{spawn, spawn_setup, Cmd, Event, SetupJob};
+use devman_core::installer::{self, JdkPackage, Manifest};
+use devman_core::{Diagnostics, Env, SystemRunner};
 use devman_core::bridge::DeviceDefinition;
 use devman_core::{AdbDevice, DeviceBridge, DeviceState, LaunchOptions, SdkBridge, SystemImage, VirtualDevice};
 use eframe::egui;
@@ -32,7 +34,22 @@ struct WizardState {
     image: usize,
 }
 
+#[derive(Default)]
+struct SetupState {
+    open: bool,
+    loading: bool,
+    running: bool,
+    accepted: bool,
+    info: Option<(Manifest, Option<JdkPackage>)>,
+    progress: Option<(String, u64, Option<u64>)>,
+    log: Vec<String>,
+    error: Option<String>,
+}
+
 pub struct App {
+    runner: Arc<SystemRunner>,
+    env: Env,
+    setup: SetupState,
     bridge: Arc<SdkBridge>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -58,9 +75,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(bridge: Arc<SdkBridge>) -> Self {
+    pub fn new(bridge: Arc<SdkBridge>, runner: Arc<SystemRunner>, env: Env) -> Self {
         let (tx, rx) = channel();
         Self {
+            runner,
+            env,
+            setup: SetupState::default(),
             bridge,
             tx,
             rx,
@@ -104,12 +124,40 @@ impl App {
                     self.last_refresh = Instant::now() - REFRESH_EVERY; // refresh soon
                 }
                 Event::Error(e) => {
+                    if self.setup.loading {
+                        self.setup.loading = false;
+                        self.setup.error = Some(e.clone());
+                    }
                     self.status = format!("エラー: {e}");
                     self.refreshing = false;
                 }
                 Event::Snapshots(n, v) => self.snapshots = Some((n, v)),
                 Event::Defs(d) => self.defs = d,
                 Event::Images(i) => self.images = i,
+                Event::SetupInfo { manifest, jdk } => {
+                    self.setup.loading = false;
+                    self.setup.info = Some((manifest, jdk));
+                }
+                Event::SetupProgress { label, done, total } => self.setup.progress = Some((label, done, total)),
+                Event::SetupLog(l) => {
+                    self.setup.progress = None;
+                    self.setup.log.push(l);
+                }
+                Event::SetupDone(res) => {
+                    self.setup.running = false;
+                    self.setup.progress = None;
+                    match res {
+                        Ok(()) => {
+                            let root = self.sdk_install_dir();
+                            let diag = Diagnostics::detect(root.as_deref(), &self.env);
+                            self.bridge = Arc::new(self.bridge.rebuild(diag));
+                            self.setup.log.push("セットアップが完了しました。".into());
+                            self.status = "SDK をセットアップしました".into();
+                            self.last_refresh = Instant::now() - REFRESH_EVERY;
+                        }
+                        Err(e) => self.setup.error = Some(e),
+                    }
+                }
                 Event::Progress(l) => {
                     self.progress.push(l);
                     if self.progress.len() > 200 {
@@ -126,8 +174,19 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
-    fn diagnostics_ui(&self, ui: &mut egui::Ui) {
-        let d = &self.bridge.diag;
+    fn sdk_install_dir(&self) -> Option<std::path::PathBuf> {
+        self.env.bundled_sdk_dir().map(|p| p.to_path_buf())
+    }
+
+    fn java_missing(&self) -> bool {
+        let jh = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from);
+        let local = self.env.bundled_jdk_dir().and_then(|d| installer::local_java_home(&d));
+        !(local.is_some() || installer::java_available(jh.as_deref(), std::env::var_os("PATH").as_deref()))
+    }
+
+    fn diagnostics_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let bridge = self.bridge.clone();
+        let d = &bridge.diag;
         let problems = d.problems();
         let title = if problems.is_empty() { "診断: OK".to_string() } else { format!("診断: {} 件の問題", problems.len()) };
         egui::CollapsingHeader::new(title).default_open(!problems.is_empty()).show(ui, |ui| {
@@ -147,6 +206,15 @@ impl App {
             }
             for p in &problems {
                 ui.colored_label(egui::Color32::YELLOW, p);
+            }
+            let java_missing = self.java_missing();
+            if java_missing {
+                ui.colored_label(egui::Color32::YELLOW, "Java が見つかりません（AVD 作成・イメージ導入に必要）");
+            }
+            let need_setup = !d.sdk_exists || d.tool(devman_core::sdk::Tool::SdkManager).is_none() || java_missing;
+            if need_setup && ui.button("SDK / JDK をダウンロードしてセットアップ…").clicked() {
+                self.setup = SetupState { open: true, loading: true, ..Default::default() };
+                self.send(ctx, Cmd::FetchSetupInfo { need_jdk: java_missing });
             }
         });
     }
@@ -314,7 +382,71 @@ impl App {
         });
     }
 
+    fn setup_window(&mut self, ctx: &egui::Context) {
+        if !self.setup.open {
+            return;
+        }
+        let mut open = true;
+        let mut start = false;
+        let mb = |n: u64| n as f64 / 1_048_576.0;
+        egui::Window::new("SDK セットアップ").open(&mut open).default_size([640.0, 480.0]).show(ctx, |ui| {
+            let dest = self.sdk_install_dir().map(|p| p.display().to_string()).unwrap_or_default();
+            ui.label(format!("インストール先: {dest}（devman の実行フォルダ内）"));
+            if self.setup.loading {
+                ui.spinner();
+                ui.label("ライセンス情報を取得中…");
+            }
+            if let Some(e) = &self.setup.error {
+                ui.colored_label(egui::Color32::LIGHT_RED, format!("エラー: {e}"));
+            }
+            if let Some((m, jdk)) = &self.setup.info {
+                ui.label(format!("Android SDK Command-line Tools（約 {:.0} MB）、platform-tools、emulator を導入します。", mb(m.cmdline_tools.size)));
+                if let Some(j) = jdk {
+                    ui.label(format!("加えて JDK（約 {:.0} MB）を実行フォルダ内の jdk に導入します。", mb(j.size)));
+                    ui.label(installer::JDK_NOTICE);
+                }
+                ui.label("Android Software Development Kit License Agreement:");
+                egui::ScrollArea::vertical().id_salt("lic").max_height(220.0).show(ui, |ui| {
+                    ui.monospace(&m.license_text);
+                });
+                ui.add_enabled(!self.setup.running, egui::Checkbox::new(&mut self.setup.accepted, "上記のライセンス条項（Android SDK / JDK）に同意します"));
+                if ui
+                    .add_enabled(self.setup.accepted && !self.setup.running, egui::Button::new("ダウンロードしてインストール"))
+                    .clicked()
+                {
+                    start = true;
+                }
+            }
+            if let Some((label, done, total)) = &self.setup.progress {
+                let frac = total.map(|t| *done as f32 / t.max(1) as f32).unwrap_or(0.0);
+                ui.add(egui::ProgressBar::new(frac).text(format!("{label}: {:.0} MB", mb(*done))));
+            }
+            egui::ScrollArea::vertical().id_salt("setuplog").max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
+                for l in &self.setup.log {
+                    ui.monospace(l);
+                }
+            });
+        });
+        if start {
+            if let (Some((manifest, jdk)), Some(sdk_root)) = (self.setup.info.clone(), self.sdk_install_dir()) {
+                if let Some(jdk_dir) = self.env.bundled_jdk_dir() {
+                    self.setup.running = true;
+                    self.setup.error = None;
+                    spawn_setup(
+                        SetupJob { runner: self.runner.clone(), manifest, jdk, sdk_root, jdk_dir },
+                        self.tx.clone(),
+                        ctx.clone(),
+                    );
+                }
+            }
+        }
+        if !open && !self.setup.running {
+            self.setup.open = false;
+        }
+    }
+
     fn windows_ui(&mut self, ctx: &egui::Context) {
+        self.setup_window(ctx);
         // Edit config
         let mut close_edit = false;
         let mut save: Option<Cmd> = None;
@@ -503,7 +635,7 @@ impl App {
     fn frame(&mut self, ctx: &egui::Context) {
         self.drain(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            self.diagnostics_ui(ui);
+            self.diagnostics_ui(ui, ctx);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Virtual, "Virtual");
                 ui.selectable_value(&mut self.tab, Tab::Physical, "Physical");
@@ -535,8 +667,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let env = Env::for_test(&[("ANDROID_AVD_HOME", dir.to_str().unwrap())], None, None);
         let diag = Diagnostics::detect_for(Some(&dir), &env, false);
-        let bridge = Arc::new(SdkBridge::new(diag, dir.join("logs"), Arc::new(SystemRunner)));
-        let mut app = App::new(bridge);
+        let runner = Arc::new(SystemRunner::default());
+        let bridge = Arc::new(SdkBridge::new(diag, dir.join("logs"), runner));
+        let mut app = App::new(bridge, Arc::new(SystemRunner::default()), env.with_bundled_sdk(dir.join("sdk")));
+        app.setup.open = true;
+        app.setup.info = Some((
+            Manifest { license_text: "lic".into(), cmdline_tools: installer::Archive { url: "u".into(), size: 1, sha1: "s".into() } },
+            None,
+        ));
         let ctx = egui::Context::default();
         app.wizard.open = true;
         app.edit = Some(EditState { name: "a".into(), ram: "1".into(), storage: "".into(), gpu: "auto".into() });

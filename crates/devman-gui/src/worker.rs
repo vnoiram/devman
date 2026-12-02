@@ -4,7 +4,10 @@ use devman_core::bridge::DeviceDefinition;
 use devman_core::{
     AdbDevice, AvdRepository, DeviceBridge, ImageCatalog, LaunchOptions, SdkBridge, SystemImage, VirtualDevice,
 };
+use devman_core::installer::{self, JdkPackage, Manifest, SdkInstaller, UreqDownloader};
+use devman_core::SystemRunner;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -23,6 +26,7 @@ pub enum Cmd {
     InstallImage(String),
     Pair(String, String),
     Connect(String),
+    FetchSetupInfo { need_jdk: bool },
 }
 
 pub enum Event {
@@ -33,6 +37,10 @@ pub enum Event {
     Defs(Vec<DeviceDefinition>),
     Images(Vec<SystemImage>),
     Progress(String),
+    SetupInfo { manifest: Manifest, jdk: Option<JdkPackage> },
+    SetupProgress { label: String, done: u64, total: Option<u64> },
+    SetupLog(String),
+    SetupDone(Result<(), String>),
 }
 
 pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>, ctx: eframe::egui::Context) {
@@ -104,10 +112,61 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>, ctx: eframe::e
                 Ok(m) => send(Event::Status(m)),
                 Err(e) => send(Event::Error(e.to_string())),
             },
+            Cmd::FetchSetupInfo { need_jdk } => {
+                let http = UreqDownloader;
+                let manifest = installer::fetch_manifest(&http);
+                let jdk = if need_jdk { installer::fetch_jdk(&http).map(Some) } else { Ok(None) };
+                match (manifest, jdk) {
+                    (Ok(manifest), Ok(jdk)) => send(Event::SetupInfo { manifest, jdk }),
+                    (Err(e), _) | (_, Err(e)) => send(Event::Error(e.to_string())),
+                }
+            }
             Cmd::Connect(hp) => match bridge.connect(&hp) {
                 Ok(m) => send(Event::Status(m)),
                 Err(e) => send(Event::Error(e.to_string())),
             },
         }
+    });
+}
+
+pub struct SetupJob {
+    pub runner: Arc<SystemRunner>,
+    pub manifest: Manifest,
+    pub jdk: Option<JdkPackage>,
+    pub sdk_root: PathBuf,
+    pub jdk_dir: PathBuf,
+}
+
+/// Install JDK (optional), command-line tools, accept licenses, then
+/// platform-tools and emulator. Call only after the user accepted the licenses.
+pub fn spawn_setup(job: SetupJob, tx: Sender<Event>, ctx: eframe::egui::Context) {
+    std::thread::spawn(move || {
+        let send = |e: Event| {
+            let _ = tx.send(e);
+            ctx.request_repaint();
+        };
+        let http = UreqDownloader;
+        let res = (|| -> std::io::Result<()> {
+            if let Some(j) = &job.jdk {
+                send(Event::SetupLog("JDK をダウンロード中…".into()));
+                installer::install_jdk(&http, j, &job.jdk_dir, &mut |d, t| {
+                    send(Event::SetupProgress { label: "JDK".into(), done: d, total: t })
+                })?;
+            }
+            if let Some(h) = installer::local_java_home(&job.jdk_dir) {
+                job.runner.set_java_home(Some(h));
+            }
+            std::fs::create_dir_all(&job.sdk_root)?;
+            let inst = SdkInstaller { http: &http, runner: &*job.runner, root: job.sdk_root.clone() };
+            send(Event::SetupLog("Command-line Tools をダウンロード中…".into()));
+            inst.install_cmdline_tools(&job.manifest, &mut |d, t| {
+                send(Event::SetupProgress { label: "Command-line Tools".into(), done: d, total: t })
+            })?;
+            send(Event::SetupLog("ライセンスを処理中…".into()));
+            inst.accept_licenses()?;
+            send(Event::SetupLog("platform-tools / emulator をインストール中…".into()));
+            inst.install_packages(&["platform-tools", "emulator"], &mut |l| send(Event::SetupLog(l.to_string())))
+        })();
+        send(Event::SetupDone(res.map_err(|e| e.to_string())));
     });
 }

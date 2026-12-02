@@ -36,7 +36,7 @@ esac"#);
     let env = Env::from_process();
     let diag = Diagnostics::detect_for(Some(&sdk), &env, false);
     assert!(diag.problems().iter().all(|p| !p.contains("見つかりません（SDK")), "{:?}", diag.problems());
-    let b = SdkBridge::new(diag, base.join("logs"), Arc::new(SystemRunner));
+    let b = SdkBridge::new(diag, base.join("logs"), Arc::new(SystemRunner::default()));
 
     let imgs = b.list_images().unwrap();
     assert_eq!(imgs.len(), 1);

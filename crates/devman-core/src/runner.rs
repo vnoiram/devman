@@ -32,8 +32,24 @@ pub trait CommandRunner: Send + Sync {
     fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()>;
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemRunner;
+/// Runs real processes. `JAVA_HOME` can be pointed at a locally installed
+/// JDK so `sdkmanager` / `avdmanager` work without a system-wide Java.
+#[derive(Debug, Default)]
+pub struct SystemRunner {
+    java_home: std::sync::RwLock<Option<std::path::PathBuf>>,
+}
+
+impl SystemRunner {
+    pub fn set_java_home(&self, dir: Option<std::path::PathBuf>) {
+        *self.java_home.write().unwrap() = dir;
+    }
+
+    fn apply_env(&self, cmd: &mut Command) {
+        if let Some(h) = self.java_home.read().unwrap().as_ref() {
+            cmd.env("JAVA_HOME", h);
+        }
+    }
+}
 
 #[cfg(windows)]
 fn no_window(cmd: &mut Command) {
@@ -49,6 +65,7 @@ impl CommandRunner for SystemRunner {
         use std::io::Write;
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.apply_env(&mut cmd);
         no_window(&mut cmd);
         let mut child = cmd.spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -67,6 +84,7 @@ impl CommandRunner for SystemRunner {
         use std::io::Read;
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        self.apply_env(&mut cmd);
         no_window(&mut cmd);
         let mut child = cmd.spawn()?;
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -114,6 +132,7 @@ impl CommandRunner for SystemRunner {
     fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()> {
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::null());
+        self.apply_env(&mut cmd);
         match log {
             Some(path) => {
                 if let Some(dir) = path.parent() {

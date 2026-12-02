@@ -29,11 +29,14 @@ fn main() -> eframe::Result {
     let env = Env::from_process();
     let diag = Diagnostics::detect(sdk_arg.as_deref(), &env);
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-    let bridge = Arc::new(SdkBridge::new(diag, log_dir(home), Arc::new(SystemRunner)));
+    let runner = Arc::new(SystemRunner::default());
+    // Use a JDK installed next to the executable, if any.
+    runner.set_java_home(env.bundled_jdk_dir().and_then(|d| devman_core::installer::local_java_home(&d)));
+    let bridge = Arc::new(SdkBridge::new(diag, log_dir(home), runner.clone()));
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([960.0, 600.0]).with_title("devman"),
         ..Default::default()
     };
-    eframe::run_native("devman", options, Box::new(move |_cc| Ok(Box::new(app::App::new(bridge)))))
+    eframe::run_native("devman", options, Box::new(move |_cc| Ok(Box::new(app::App::new(bridge, runner, env)))))
 }

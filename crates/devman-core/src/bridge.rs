@@ -88,6 +88,11 @@ impl SdkBridge {
         Self { diag, avd_home, log_dir, runner }
     }
 
+    /// Same configuration with fresh diagnostics (e.g. after installing the SDK).
+    pub fn rebuild(&self, diag: Diagnostics) -> Self {
+        Self::new(diag, self.log_dir.clone(), self.runner.clone())
+    }
+
     fn tool(&self, tool: Tool) -> io::Result<&Path> {
         self.diag
             .tool(tool)

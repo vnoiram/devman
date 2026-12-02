@@ -9,6 +9,7 @@ pub struct Env {
     vars: HashMap<String, String>,
     home: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
+    bundled_sdk: Option<PathBuf>,
 }
 
 impl Env {
@@ -19,7 +20,25 @@ impl Env {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        Self { vars, home, local_app_data }
+        let bundled_sdk = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.join("sdk")));
+        Self { vars, home, local_app_data, bundled_sdk }
+    }
+
+    /// `<folder of the devman executable>/sdk` — where the in-app installer puts the SDK.
+    pub fn bundled_sdk_dir(&self) -> Option<&Path> {
+        self.bundled_sdk.as_deref()
+    }
+
+    /// `<folder of the devman executable>/jdk` — where the in-app installer puts the JDK.
+    pub fn bundled_jdk_dir(&self) -> Option<PathBuf> {
+        self.bundled_sdk.as_ref().and_then(|p| p.parent()).map(|p| p.join("jdk"))
+    }
+
+    pub fn with_bundled_sdk(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.bundled_sdk = Some(dir.into());
+        self
     }
 
     pub fn for_test(vars: &[(&str, &str)], home: Option<&str>, local_app_data: Option<&str>) -> Self {
@@ -27,6 +46,7 @@ impl Env {
             vars: vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             home: home.map(PathBuf::from),
             local_app_data: local_app_data.map(PathBuf::from),
+            bundled_sdk: None,
         }
     }
 
@@ -40,6 +60,7 @@ pub enum SdkSource {
     Argument,
     AndroidHome,
     AndroidSdkRoot,
+    Bundled,
     Default,
 }
 
@@ -49,7 +70,8 @@ pub struct SdkLocation {
     pub source: SdkSource,
 }
 
-/// Resolution order: explicit arg → ANDROID_HOME → ANDROID_SDK_ROOT → OS default.
+/// Resolution order: explicit arg → ANDROID_HOME → ANDROID_SDK_ROOT →
+/// `<exe dir>/sdk` (if present) → OS default.
 pub fn resolve_sdk(arg: Option<&Path>, env: &Env, windows: bool) -> Option<SdkLocation> {
     if let Some(p) = arg {
         return Some(SdkLocation { path: p.to_path_buf(), source: SdkSource::Argument });
@@ -59,6 +81,9 @@ pub fn resolve_sdk(arg: Option<&Path>, env: &Env, windows: bool) -> Option<SdkLo
     }
     if let Some(p) = env.get("ANDROID_SDK_ROOT") {
         return Some(SdkLocation { path: p, source: SdkSource::AndroidSdkRoot });
+    }
+    if let Some(p) = env.bundled_sdk.as_ref().filter(|p| p.is_dir()) {
+        return Some(SdkLocation { path: p.clone(), source: SdkSource::Bundled });
     }
     let default = if windows {
         env.local_app_data.as_ref().map(|d| d.join("Android").join("Sdk"))
@@ -208,6 +233,19 @@ mod tests {
         assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::AndroidSdkRoot);
         let env = Env::for_test(&[("ANDROID_HOME", "")], Some("/h"), None);
         assert_eq!(resolve_sdk(None, &env, false).unwrap().path, PathBuf::from("/h/Android/Sdk"));
+    }
+
+    #[test]
+    fn bundled_sdk_precedes_default_but_not_env() {
+        let dir = std::env::temp_dir().join(format!("devman-bundled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = Env::for_test(&[], Some("/h"), None).with_bundled_sdk(&dir);
+        assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::Bundled);
+        let env = Env::for_test(&[("ANDROID_HOME", "/a")], Some("/h"), None).with_bundled_sdk(&dir);
+        assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::AndroidHome);
+        let env = Env::for_test(&[], Some("/h"), None).with_bundled_sdk(dir.join("missing"));
+        assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::Default);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

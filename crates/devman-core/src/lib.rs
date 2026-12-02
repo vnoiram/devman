@@ -4,6 +4,7 @@ pub mod adb;
 pub mod avd;
 pub mod bridge;
 pub mod ini;
+pub mod installer;
 pub mod runner;
 pub mod sdk;
 
