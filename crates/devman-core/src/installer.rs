@@ -556,12 +556,8 @@ mod tests {
     #[test]
     fn extracts_tar_gz_with_hardlink_and_rejects_traversal() {
         let root = tmp("tar");
-        let build = |entries: &dyn Fn(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>)| {
+        let data = {
             let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-            entries(&mut b);
-            b.into_inner().unwrap().finish().unwrap()
-        };
-        let data = build(&|b| {
             let mut h = tar::Header::new_gnu();
             h.set_size(1);
             h.set_mode(0o755);
@@ -572,7 +568,8 @@ mod tests {
             l.set_size(0);
             l.set_cksum();
             b.append_link(&mut l, "jdk-17/bin/java2", "jdk-17/bin/java").unwrap();
-        });
+            b.into_inner().unwrap().finish().unwrap()
+        };
         let f = root.join("a.tar.gz");
         fs::write(&f, &data).unwrap();
         extract_tar_gz_strip_first(&f, &root.join("out")).unwrap();
