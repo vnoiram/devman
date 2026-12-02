@@ -234,7 +234,7 @@ impl App {
                     });
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(12.0);
         }
 
         let title = if problems.is_empty() && !java_missing { "診断の詳細: 問題なし".to_string() } else { "診断の詳細".to_string() };
@@ -260,6 +260,7 @@ impl App {
                 ui.colored_label(warn_color(ui), "Java が見つかりません（AVD 作成・イメージ導入に必要）");
             }
         });
+        ui.add_space(6.0);
     }
 
     fn images_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -485,15 +486,26 @@ impl App {
         self.drain(ctx);
         egui::TopBottomPanel::top("top").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 14))).show(ctx, |ui| {
             self.diagnostics_ui(ui, ctx);
-            ui.add_space(4.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.0;
-                ui.spacing_mut().button_padding = egui::vec2(16.0, 8.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().button_padding = egui::vec2(18.0, 9.0);
                 for (tab, label) in [(Tab::Virtual, "Virtual"), (Tab::Physical, "Physical"), (Tab::Images, "System Images"), (Tab::Pair, "Wi-Fi")] {
-                    ui.selectable_value(&mut self.tab, tab, egui::RichText::new(label).size(16.0));
+                    let selected = self.tab == tab;
+                    let v = ui.visuals();
+                    let (fill, text) = if selected {
+                        (v.selection.bg_fill, v.selection.stroke.color)
+                    } else {
+                        (v.widgets.inactive.weak_bg_fill, v.text_color())
+                    };
+                    let rich = egui::RichText::new(label).size(16.0);
+                    let rich = if selected { rich.strong().color(text) } else { rich };
+                    if ui.add(egui::Button::new(rich).fill(fill).corner_radius(6.0)).clicked() {
+                        self.tab = tab;
+                    }
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(4.0);
         });
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 10))).show(ctx, |ui| {
             ui.label(&self.status);
