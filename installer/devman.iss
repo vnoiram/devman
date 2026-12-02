@@ -15,6 +15,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\target\installer
 OutputBaseFilename=devman-setup-{#AppVersion}
 LicenseFile=..\LICENSE
+SetupIconFile=..\crates\devman-ui\assets\devman.ico
 Compression=lzma2
 SolidCompression=yes
 UninstallDisplayIcon={app}\devman.exe

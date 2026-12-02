@@ -513,11 +513,13 @@ pub fn install_vcredist(
     runner: &dyn CommandRunner,
     work_dir: &Path,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
+    on_status: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
     fs::create_dir_all(work_dir)?;
     let exe = work_dir.join("vc_redist.x64.exe");
     let result = (|| {
         http.download(VCREDIST_URL, &exe, on_progress)?;
+        on_status("署名を検証中…");
         let q = ps_quote(&exe);
         let verify = format!(
             "$s = Get-AuthenticodeSignature -LiteralPath {q}; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {{ [Console]::Error.WriteLine('署名の検証に失敗しました'); exit 1 }}"
@@ -526,15 +528,30 @@ pub fn install_vcredist(
         if !out.success() {
             return Err(err("Visual C++ インストーラーの署名を検証できませんでした"));
         }
+        on_status("インストール中…（進捗ウィンドウが表示されます。管理者権限の確認が出た場合は許可してください。数分かかることがあります）");
+        let log = work_dir.join("vcredist.log");
+        // Embedded double quotes keep paths with spaces as one argument.
+        let qlog = format!("'\"{}\"'", log.display().to_string().replace('\'', "''"));
+        // Wait with a timeout instead of -Wait so a stuck installer cannot hang the app (10 minutes).
         let install = format!(
-            "try {{ $p = Start-Process -FilePath {q} -ArgumentList '/quiet','/norestart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+            "try {{ $p = Start-Process -FilePath {q} -ArgumentList '/passive','/norestart','/log',{qlog} -Verb RunAs -PassThru; if (-not $p.WaitForExit(600000)) {{ [Console]::Error.WriteLine('インストーラーが時間内に終了しませんでした'); exit 2 }}; exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
         );
         let out = powershell(runner, &install)?;
-        // Same switches/codes as the winget and Chocolatey packages: `/quiet /norestart`;
+        // Switches follow the winget package ("SilentWithProgress" = /passive) plus /norestart;
+        // Chocolatey uses /quiet. /passive shows a progress window so a hidden failure is visible.
         // 0 = ok, 3010/1641 = ok (restart needed), 1638 = same or newer version already installed.
         match out.status {
             0 | 3010 | 1641 | 1638 => Ok(()),
-            code => Err(err(format!("Visual C++ のインストールに失敗しました（終了コード {code}）: {}", out.stderr.trim()))),
+            code => {
+                let tail: Vec<String> = fs::read_to_string(&log).unwrap_or_default().lines().rev().take(12).map(str::to_string).collect();
+                let tail: Vec<String> = tail.into_iter().rev().collect();
+                Err(err(format!(
+                    "Visual C++ のインストールに失敗しました（終了コード {code}）: {}\nログ: {}\n{}",
+                    out.stderr.trim(),
+                    log.display(),
+                    tail.join("\n")
+                )))
+            }
         }
     })();
     let _ = fs::remove_file(&exe);
@@ -809,13 +826,13 @@ mod tests {
         }
         let http = MockHttp(b"exe".to_vec());
         let ok = Ps(Mutex::new(vec![]), 3010);
-        install_vcredist(&http, &ok, &d.join("work"), &mut |_, _| {}).unwrap();
+        install_vcredist(&http, &ok, &d.join("work"), &mut |_, _| {}, &mut |_| {}).unwrap();
         let calls = ok.0.lock().unwrap().clone();
         assert!(calls[0].contains("Get-AuthenticodeSignature") && calls[0].contains("Microsoft Corporation"));
-        assert!(calls[1].contains("-Verb RunAs") && calls[1].contains("'/quiet','/norestart'"));
+        assert!(calls[1].contains("-Verb RunAs") && calls[1].contains("WaitForExit") && calls[1].contains("'/passive','/norestart','/log'"));
         assert!(!d.join("work/vc_redist.x64.exe").exists());
         let bad = Ps(Mutex::new(vec![]), 1603);
-        assert!(install_vcredist(&http, &bad, &d.join("work"), &mut |_, _| {}).is_err());
+        assert!(install_vcredist(&http, &bad, &d.join("work"), &mut |_, _| {}, &mut |_| {}).is_err());
         fs::remove_dir_all(d).unwrap();
     }
 

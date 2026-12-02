@@ -176,8 +176,12 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
             if job.vcredist {
                 send(Event::SetupLog("Visual C++ ランタイムをダウンロード中…（インストール時に管理者権限の確認が出ます）".into()));
                 let work = job.sdk_root.parent().unwrap_or(&job.sdk_root).join(".vcredist");
-                installer::install_vcredist(&http, &*job.runner, &work, &mut progress("Visual C++ ランタイム"))?;
-                send(Event::SetupLog("Visual C++ ランタイムをインストールしました".into()));
+                installer::install_vcredist(&http, &*job.runner, &work, &mut progress("Visual C++ ランタイム"), &mut |m| send(Event::SetupLog(m.to_string())))?;
+                if installer::needs_vcredist() {
+                    send(Event::SetupLog(format!("注意: インストーラーは成功を返しましたが、ランタイムがまだ見つかりません。ログ: {}", work.join("vcredist.log").display())));
+                } else {
+                    send(Event::SetupLog("Visual C++ ランタイムをインストールしました".into()));
+                }
             }
             if let Some(j) = &job.jdk {
                 send(Event::SetupLog("JDK をダウンロード中…".into()));
