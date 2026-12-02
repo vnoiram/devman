@@ -25,6 +25,8 @@ SDK や Java が見つからない場合、アプリ内からライセンスを�
 ```
 cargo run -p devman-gui --release -- [--sdk /path/to/Sdk]
 ```
+描画バックエンドは `--renderer auto|glow|wgpu`（環境変数 `DEVMAN_RENDERER` でも可）で切り替えられます。既定の `auto` は OpenGL を試し、起動に失敗したら wgpu（Windows では DirectX 12）で再起動します。
+
 SDK 解決順: `--sdk` → `ANDROID_HOME` → `ANDROID_SDK_ROOT` → OS 既定。
 AVD ホーム: `ANDROID_AVD_HOME` → `ANDROID_USER_HOME/avd` → `~/.android/avd`。
 

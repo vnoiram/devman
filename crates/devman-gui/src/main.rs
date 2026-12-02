@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod fonts;
 mod worker;
 
 use devman_core::{Diagnostics, Env, SdkBridge, SystemRunner};
@@ -41,18 +42,54 @@ fn select_adapter(
         .ok_or_else(|| format!("対応する GPU/ソフトウェアアダプターがありません（{} 件検出）", adapters.len()))
 }
 
-fn main() -> eframe::Result {
-    let mut sdk_arg: Option<PathBuf> = None;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RendererChoice {
+    /// Try OpenGL first; if the window cannot be created, restart with wgpu.
+    Auto,
+    Glow,
+    Wgpu,
+}
+
+impl RendererChoice {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "glow" | "gl" | "opengl" => Some(Self::Glow),
+            "wgpu" | "dx12" => Some(Self::Wgpu),
+            _ => None,
+        }
+    }
+}
+
+struct Args {
+    sdk: Option<PathBuf>,
+    renderer: RendererChoice,
+}
+
+/// `--sdk <path>`, `--renderer auto|glow|wgpu` (or env `DEVMAN_RENDERER`).
+fn parse_args() -> Args {
+    let mut sdk = None;
+    let mut renderer = std::env::var("DEVMAN_RENDERER").ok().and_then(|v| RendererChoice::parse(&v)).unwrap_or(RendererChoice::Auto);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--sdk" {
-            sdk_arg = args.next().map(PathBuf::from);
+            sdk = args.next().map(PathBuf::from);
         } else if let Some(v) = a.strip_prefix("--sdk=") {
-            sdk_arg = Some(PathBuf::from(v));
+            sdk = Some(PathBuf::from(v));
+        } else if a == "--renderer" || a.starts_with("--renderer=") {
+            let v = a.strip_prefix("--renderer=").map(str::to_string).or_else(|| args.next());
+            match v.as_deref().and_then(RendererChoice::parse) {
+                Some(r) => renderer = r,
+                None => eprintln!("unknown renderer {v:?} (use auto|glow|wgpu)"),
+            }
         }
     }
+    Args { sdk, renderer }
+}
+
+fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
     let env = Env::from_process();
-    let diag = Diagnostics::detect(sdk_arg.as_deref(), &env);
+    let diag = Diagnostics::detect(args.sdk.as_deref(), &env);
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let runner = Arc::new(SystemRunner::default());
     // Use a JDK installed by devman in the user data dir, if any.
@@ -61,8 +98,6 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([960.0, 600.0]).with_title("devman"),
-        // Windows Sandbox / VMs often lack OpenGL 2.0 but have DirectX (WARP),
-        // so use wgpu (DX12 with GL fallback) on Windows.
         wgpu_options: {
             let mut o = eframe::egui_wgpu::WgpuConfiguration::default();
             if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut o.wgpu_setup {
@@ -70,8 +105,42 @@ fn main() -> eframe::Result {
             }
             o
         },
-        renderer: if cfg!(windows) { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow },
+        renderer,
         ..Default::default()
     };
-    eframe::run_native("devman", options, Box::new(move |_cc| Ok(Box::new(app::App::new(bridge, runner, env)))))
+    eframe::run_native("devman", options, Box::new(move |cc| {
+            if fonts::install_cjk_font(&cc.egui_ctx).is_none() {
+                eprintln!("no system CJK font found; Japanese text may not render");
+            }
+            Ok(Box::new(app::App::new(bridge, runner, env)))
+        }),)
+}
+
+fn main() -> eframe::Result {
+    let args = parse_args();
+    match args.renderer {
+        RendererChoice::Glow => run(&args, eframe::Renderer::Glow),
+        RendererChoice::Wgpu => run(&args, eframe::Renderer::Wgpu),
+        RendererChoice::Auto => {
+            let err = match run(&args, eframe::Renderer::Glow) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            // winit allows only one event loop per process, so retry in a fresh process.
+            eprintln!("OpenGL renderer failed ({err}); retrying with wgpu");
+            let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?);
+            if let Some(sdk) = &args.sdk {
+                cmd.arg("--sdk").arg(sdk);
+            }
+            cmd.args(["--renderer", "wgpu"]);
+            match cmd.status() {
+                Ok(st) if st.success() => Ok(()),
+                Ok(st) => {
+                    eprintln!("wgpu renderer exited with {st}");
+                    std::process::exit(st.code().unwrap_or(1));
+                }
+                Err(e) => Err(eframe::Error::AppCreation(Box::new(e))),
+            }
+        }
+    }
 }
