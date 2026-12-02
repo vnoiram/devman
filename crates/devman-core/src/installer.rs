@@ -25,13 +25,20 @@ pub trait Downloader: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UreqDownloader;
 
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(20))
+        .timeout_read(std::time::Duration::from_secs(60))
+        .build()
+}
+
 impl Downloader for UreqDownloader {
     fn get_text(&self, url: &str) -> io::Result<String> {
-        ureq::get(url).call().map_err(|e| err(format!("取得失敗: {e}")))?.into_string()
+        agent().get(url).call().map_err(|e| err(format!("取得失敗: {e}")))?.into_string()
     }
 
     fn download(&self, url: &str, dest: &Path, on_progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()> {
-        let resp = ureq::get(url).call().map_err(|e| err(format!("ダウンロード失敗: {e}")))?;
+        let resp = agent().get(url).call().map_err(|e| err(format!("ダウンロード失敗: {e}")))?;
         let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
         let mut reader = resp.into_reader();
         let mut file = fs::File::create(dest)?;
@@ -314,6 +321,17 @@ fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
         if let Some(p) = out.parent() {
             fs::create_dir_all(p)?;
         }
+        if entry.header().entry_type() == tar::EntryType::Link {
+            // Hard-link targets are archive paths including the top-level dir.
+            let target = entry.link_name()?.ok_or_else(|| err("リンク先がありません"))?.into_owned();
+            if target.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                return Err(err(format!("不正なリンク先: {}", target.display())));
+            }
+            let target: PathBuf = target.components().skip(1).collect();
+            let _ = fs::remove_file(&out);
+            fs::hard_link(dest.join(target), &out)?;
+            continue;
+        }
         entry.unpack(&out)?;
     }
     Ok(())
@@ -533,6 +551,45 @@ mod tests {
         assert_eq!(m.cmdline_tools.sha1.len(), 40);
         let j = fetch_jdk(&UreqDownloader).unwrap();
         assert_eq!(j.sha256.len(), 64);
+    }
+
+    #[test]
+    fn extracts_tar_gz_with_hardlink_and_rejects_traversal() {
+        let root = tmp("tar");
+        let build = |entries: &dyn Fn(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>)| {
+            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            entries(&mut b);
+            b.into_inner().unwrap().finish().unwrap()
+        };
+        let data = build(&|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o755);
+            h.set_cksum();
+            b.append_data(&mut h, "jdk-17/bin/java", &b"j"[..]).unwrap();
+            let mut l = tar::Header::new_gnu();
+            l.set_entry_type(tar::EntryType::Link);
+            l.set_size(0);
+            l.set_cksum();
+            b.append_link(&mut l, "jdk-17/bin/java2", "jdk-17/bin/java").unwrap();
+        });
+        let f = root.join("a.tar.gz");
+        fs::write(&f, &data).unwrap();
+        extract_tar_gz_strip_first(&f, &root.join("out")).unwrap();
+        assert!(root.join("out/bin/java").is_file());
+        assert!(root.join("out/bin/java2").is_file());
+
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        h.set_cksum();
+        let mut raw = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        // append_data rejects "..", so write the name into the header directly.
+        h.as_old_mut().name[..12].copy_from_slice(b"x/../../evil");
+        h.set_cksum();
+        raw.append(&h, &b"x"[..]).unwrap();
+        fs::write(&f, raw.into_inner().unwrap().finish().unwrap()).unwrap();
+        assert!(extract_tar_gz_strip_first(&f, &root.join("out2")).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

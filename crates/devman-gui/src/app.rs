@@ -34,6 +34,12 @@ struct WizardState {
     image: usize,
 }
 
+fn java_missing_for(env: &Env) -> bool {
+    let jh = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from);
+    let local = env.bundled_jdk_dir().and_then(|d| installer::local_java_home(&d));
+    !(local.is_some() || installer::java_available(jh.as_deref(), std::env::var_os("PATH").as_deref()))
+}
+
 #[derive(Default)]
 struct SetupState {
     open: bool,
@@ -50,6 +56,7 @@ pub struct App {
     runner: Arc<SystemRunner>,
     env: Env,
     setup: SetupState,
+    java_missing: bool,
     bridge: Arc<SdkBridge>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -77,10 +84,12 @@ pub struct App {
 impl App {
     pub fn new(bridge: Arc<SdkBridge>, runner: Arc<SystemRunner>, env: Env) -> Self {
         let (tx, rx) = channel();
+        let java_missing = java_missing_for(&env);
         Self {
             runner,
             env,
             setup: SetupState::default(),
+            java_missing,
             bridge,
             tx,
             rx,
@@ -151,6 +160,7 @@ impl App {
                             let root = self.sdk_install_dir();
                             let diag = Diagnostics::detect(root.as_deref(), &self.env);
                             self.bridge = Arc::new(self.bridge.rebuild(diag));
+                            self.java_missing = java_missing_for(&self.env);
                             self.setup.log.push("セットアップが完了しました。".into());
                             self.status = "SDK をセットアップしました".into();
                             self.last_refresh = Instant::now() - REFRESH_EVERY;
@@ -178,12 +188,6 @@ impl App {
         self.env.bundled_sdk_dir().map(|p| p.to_path_buf())
     }
 
-    fn java_missing(&self) -> bool {
-        let jh = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from);
-        let local = self.env.bundled_jdk_dir().and_then(|d| installer::local_java_home(&d));
-        !(local.is_some() || installer::java_available(jh.as_deref(), std::env::var_os("PATH").as_deref()))
-    }
-
     fn diagnostics_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let bridge = self.bridge.clone();
         let d = &bridge.diag;
@@ -207,7 +211,7 @@ impl App {
             for p in &problems {
                 ui.colored_label(egui::Color32::YELLOW, p);
             }
-            let java_missing = self.java_missing();
+            let java_missing = self.java_missing;
             if java_missing {
                 ui.colored_label(egui::Color32::YELLOW, "Java が見つかりません（AVD 作成・イメージ導入に必要）");
             }

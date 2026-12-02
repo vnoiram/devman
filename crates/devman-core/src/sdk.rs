@@ -87,13 +87,16 @@ pub fn resolve_sdk(arg: Option<&Path>, env: &Env, windows: bool) -> Option<SdkLo
     if let Some(p) = arg {
         return Some(SdkLocation { path: p.to_path_buf(), source: SdkSource::Argument });
     }
-    if let Some(p) = env.get("ANDROID_HOME") {
+    let bundled = env.bundled_sdk.as_ref().filter(|p| p.is_dir());
+    // A stale env var must not hide an SDK installed by devman.
+    let usable = |p: &PathBuf| bundled.is_none() || p.is_dir();
+    if let Some(p) = env.get("ANDROID_HOME").filter(usable) {
         return Some(SdkLocation { path: p, source: SdkSource::AndroidHome });
     }
-    if let Some(p) = env.get("ANDROID_SDK_ROOT") {
+    if let Some(p) = env.get("ANDROID_SDK_ROOT").filter(usable) {
         return Some(SdkLocation { path: p, source: SdkSource::AndroidSdkRoot });
     }
-    if let Some(p) = env.bundled_sdk.as_ref().filter(|p| p.is_dir()) {
+    if let Some(p) = bundled {
         return Some(SdkLocation { path: p.clone(), source: SdkSource::Bundled });
     }
     let default = if windows {
@@ -252,8 +255,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let env = Env::for_test(&[], Some("/h"), None).with_bundled_sdk(&dir);
         assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::Bundled);
-        let env = Env::for_test(&[("ANDROID_HOME", "/a")], Some("/h"), None).with_bundled_sdk(&dir);
+        let existing = dir.to_str().unwrap();
+        let other = std::env::temp_dir();
+        let env = Env::for_test(&[("ANDROID_HOME", other.to_str().unwrap())], Some("/h"), None).with_bundled_sdk(existing);
         assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::AndroidHome);
+        let env = Env::for_test(&[("ANDROID_HOME", "/nonexistent/x")], Some("/h"), None).with_bundled_sdk(existing);
+        assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::Bundled);
         let env = Env::for_test(&[], Some("/h"), None).with_bundled_sdk(dir.join("missing"));
         assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::Default);
         std::fs::remove_dir_all(&dir).unwrap();
