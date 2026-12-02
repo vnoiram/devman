@@ -1,0 +1,1208 @@
+//! Glue between the Slint UI and devman-core.
+
+use crate::worker::{self, Cmd, Event, SetupJob};
+use crate::*;
+use devman_core::avd::android_version;
+use devman_core::bridge::DeviceDefinition;
+use devman_core::installer::{self, JdkPackage, Manifest};
+use devman_core::{
+    api_label, format_size, AdbDevice, DeviceBridge, DeviceProps, DeviceState, FormFactor, LaunchOptions, SystemImage, VirtualDevice,
+};
+use slint::{ModelRc, SharedString, VecModel};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::mpsc::Sender;
+
+type Shared = Rc<RefCell<State>>;
+
+fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(v))
+}
+
+fn ss(s: impl AsRef<str>) -> SharedString {
+    SharedString::from(s.as_ref())
+}
+
+/// Editable `config.ini` fields: (key, label, choices — empty means free text).
+const EDIT_FIELDS: &[(&str, &str, &[&str])] = &[
+    ("hw.ramSize", "RAM (MB)", &[]),
+    ("vm.heapSize", "VM ヒープ (MB)", &[]),
+    ("disk.dataPartition.size", "内部ストレージ（例: 6G）", &[]),
+    ("sdcard.size", "SD カード（例: 512M）", &[]),
+    ("hw.gpu.mode", "グラフィックス", &["auto", "host", "swiftshader_indirect", "angle_indirect", "off"]),
+    ("hw.camera.front", "前面カメラ", &["none", "emulated", "webcam0"]),
+    ("hw.camera.back", "背面カメラ", &["none", "emulated", "webcam0"]),
+    ("hw.initialOrientation", "初期の向き", &["portrait", "landscape"]),
+    ("hw.keyboard", "ハードウェアキーボード", &["yes", "no"]),
+    ("showDeviceFrame", "デバイスフレーム表示", &["yes", "no"]),
+];
+
+#[derive(Clone)]
+struct EditField {
+    key: &'static str,
+    label: &'static str,
+    choices: &'static [&'static str],
+    value: String,
+}
+
+fn fields_from(config: &BTreeMap<String, String>) -> Vec<EditField> {
+    EDIT_FIELDS
+        .iter()
+        .map(|(key, label, choices)| EditField { key, label, choices, value: config.get(*key).cloned().unwrap_or_default() })
+        .collect()
+}
+
+fn fields_model(fields: &[EditField]) -> ModelRc<FieldRow> {
+    model(
+        fields
+            .iter()
+            .map(|f| FieldRow {
+                label: ss(f.label),
+                value: ss(&f.value),
+                // Leading "" lets an unset value show as blank instead of forcing a choice.
+                choices: model(if f.choices.is_empty() { vec![] } else { std::iter::once(ss("")).chain(f.choices.iter().map(ss)).collect() }),
+            })
+            .collect(),
+    )
+}
+
+fn fields_to_map(fields: &[EditField]) -> BTreeMap<String, String> {
+    fields
+        .iter()
+        .filter(|f| !f.value.trim().is_empty())
+        .map(|f| (f.key.to_string(), f.value.trim().to_string()))
+        .collect()
+}
+
+/// `API 34 · Android 14` (compact form for table cells).
+fn api_short(api: &str) -> String {
+    match android_version(api).and_then(|v| v.split(' ').next()) {
+        Some(v) => format!("API {api} · Android {v}"),
+        None => format!("API {api}"),
+    }
+}
+
+fn host_abi() -> &'static str {
+    if cfg!(target_arch = "aarch64") { "arm64-v8a" } else { "x86_64" }
+}
+
+struct EditCtx {
+    win: EditDialog,
+    name: String,
+    fields: Vec<EditField>,
+}
+
+struct SnapCtx {
+    win: SnapshotsDialog,
+    name: String,
+}
+
+struct LogCtx {
+    win: LogDialog,
+}
+
+struct SetupCtx {
+    win: SetupDialog,
+    info: Option<(Manifest, Option<JdkPackage>)>,
+    log: Vec<String>,
+}
+
+struct WizardCtx {
+    win: WizardDialog,
+    step: i32,
+    category: i32,
+    search: String,
+    device: Option<usize>,
+    image_tab: i32,
+    image: Option<String>,
+    name: String,
+    fields: Vec<EditField>,
+    fields_pushed: bool,
+    visible_defs: Vec<usize>,
+    visible_images: Vec<usize>,
+}
+
+pub struct State {
+    bridge: Arc<SdkBridge>,
+    runner: Arc<SystemRunner>,
+    env: Env,
+    tx: Sender<Event>,
+    virtuals: Vec<VirtualDevice>,
+    physical: Vec<AdbDevice>,
+    props: HashMap<String, DeviceProps>,
+    props_requested: HashSet<String>,
+    search: String,
+    filter: usize,
+    defs: Vec<DeviceDefinition>,
+    images: Vec<SystemImage>,
+    progress: String,
+    java_missing: bool,
+    refreshing: bool,
+    edit: Option<EditCtx>,
+    details: Option<DetailsDialog>,
+    prompt: Option<PromptDialog>,
+    snaps: Option<SnapCtx>,
+    log: Option<LogCtx>,
+    setup: Option<SetupCtx>,
+    wizard: Option<WizardCtx>,
+}
+
+fn java_missing_for(env: &Env) -> bool {
+    let jh = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+    let local = env.bundled_jdk_dir().and_then(|d| installer::local_java_home(&d));
+    !(local.is_some() || installer::java_available(jh.as_deref(), std::env::var_os("PATH").as_deref()))
+}
+
+impl State {
+    pub fn new(bridge: Arc<SdkBridge>, runner: Arc<SystemRunner>, env: Env, tx: Sender<Event>) -> Self {
+        let java_missing = java_missing_for(&env);
+        Self {
+            bridge,
+            runner,
+            env,
+            tx,
+            virtuals: vec![],
+            physical: vec![],
+            props: HashMap::new(),
+            props_requested: HashSet::new(),
+            search: String::new(),
+            filter: 0,
+            defs: vec![],
+            images: vec![],
+            progress: String::new(),
+            java_missing,
+            refreshing: false,
+            edit: None,
+            details: None,
+            prompt: None,
+            snaps: None,
+            log: None,
+            setup: None,
+            wizard: None,
+        }
+    }
+
+    fn send(&self, cmd: Cmd) {
+        worker::spawn(self.bridge.clone(), cmd, self.tx.clone());
+    }
+
+    fn sdk_install_dir(&self) -> Option<PathBuf> {
+        self.env.bundled_sdk_dir().map(|p| p.to_path_buf())
+    }
+
+    fn avd(&self, name: &str) -> Option<&VirtualDevice> {
+        self.virtuals.iter().find(|v| v.avd.name == name)
+    }
+}
+
+// ----------------------------------------------------------------- main window
+
+pub fn sync_diagnostics(ui: &MainWindow, st: &State) {
+    let d = &st.bridge.diag;
+    let mut missing = Vec::new();
+    if !d.sdk_exists {
+        missing.push("Android SDK");
+    } else if d.tool(devman_core::sdk::Tool::SdkManager).is_none() {
+        missing.push("Command-line Tools");
+    }
+    if st.java_missing {
+        missing.push("Java (JDK)");
+    }
+    ui.set_setup_needed(!missing.is_empty());
+    ui.set_setup_missing(ss(missing.join("、")));
+
+    let mut lines = Vec::new();
+    lines.push(format!("SDK: {}", d.sdk.as_ref().map(|s| s.path.display().to_string()).unwrap_or_else(|| "未検出".into())));
+    lines.push(format!("AVD ホーム: {}", d.avd_home.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未検出".into())));
+    for t in &d.tools {
+        lines.push(match &t.path {
+            Some(p) => format!("✔ {}: {}", t.tool.name(), p.display()),
+            None => format!("✘ {}: 未検出", t.tool.name()),
+        });
+    }
+    lines.push(format!("Java: {}", if st.java_missing { "未検出" } else { "OK" }));
+    lines.extend(d.problems());
+    ui.set_diag_text(ss(lines.join("\n")));
+}
+
+fn vm_rows(st: &State) -> Vec<VmRow> {
+    let q = st.search.to_lowercase();
+    let form = if st.filter == 0 { None } else { FormFactor::ALL.get(st.filter - 1).copied() };
+    st.virtuals
+        .iter()
+        .filter(|v| form.is_none_or(|f| v.avd.form_factor == f))
+        .filter(|v| q.is_empty() || v.avd.display_name.to_lowercase().contains(&q) || v.avd.name.to_lowercase().contains(&q))
+        .map(|v| {
+            let a = &v.avd;
+            let mut sub = Vec::new();
+            if let Some((w, h)) = a.resolution {
+                sub.push(format!("{w} × {h}"));
+            }
+            if let Some(d) = a.density {
+                sub.push(format!("{d} dpi"));
+            }
+            if let Some(r) = a.ram_mb {
+                sub.push(format!("RAM {r} MB"));
+            }
+            if a.play_store {
+                sub.push("Play Store".into());
+            }
+            if let Some(s) = &v.running_serial {
+                sub.push(s.clone());
+            }
+            VmRow {
+                name: ss(&a.name),
+                title: ss(&a.display_name),
+                subtitle: ss(sub.join(" · ")),
+                kind: ss(a.form_factor.label()),
+                api: ss(a.api.as_deref().map(api_short).unwrap_or_else(|| "?".into())),
+                abi: ss(a.abi.as_deref().unwrap_or("?")),
+                size: ss(format_size(a.disk_size)),
+                running: v.running_serial.is_some(),
+            }
+        })
+        .collect()
+}
+
+fn phys_rows(st: &State) -> Vec<PhysRow> {
+    st.physical
+        .iter()
+        .filter(|d| !d.is_emulator())
+        .map(|d| {
+            let p = st.props.get(&d.serial);
+            let title = match p {
+                Some(p) if !p.model.is_empty() => format!("{} {}", p.manufacturer, p.model).trim().to_string(),
+                _ => d.model.clone().unwrap_or_else(|| "-".into()),
+            };
+            let android = match p {
+                Some(p) if !p.release.is_empty() => format!("{} (API {})", p.release, p.sdk),
+                _ => "-".into(),
+            };
+            let (status, kind) = match d.state {
+                DeviceState::Device => ("Online".to_string(), 0),
+                DeviceState::Unauthorized => ("Unauthorized（端末側で許可）".to_string(), 1),
+                DeviceState::Offline => ("Offline".to_string(), 2),
+                DeviceState::Other => (d.raw_state.clone(), 3),
+            };
+            PhysRow { title: ss(title), serial: ss(&d.serial), android: ss(android), status: ss(status), status_kind: kind, can_disconnect: d.serial.contains(':') }
+        })
+        .collect()
+}
+
+fn image_rows(images: &[&SystemImage], selected: Option<&str>) -> Vec<ImageRow> {
+    images
+        .iter()
+        .map(|i| ImageRow {
+            release: ss(android_version(&i.api).map(|v| format!("Android {v}")).unwrap_or_else(|| i.api.clone())),
+            api: ss(&i.api),
+            abi: ss(&i.abi),
+            target: ss(i.target_label()),
+            installed: i.installed,
+            selected: selected == Some(i.package.as_str()),
+            package: ss(&i.package),
+        })
+        .collect()
+}
+
+fn refresh_lists(ui: &MainWindow, st: &State) {
+    ui.set_vms(model(vm_rows(st)));
+    ui.set_phys(model(phys_rows(st)));
+    let mut all: Vec<&SystemImage> = st.images.iter().collect();
+    all.sort_by_key(|i| std::cmp::Reverse(i.api_number()));
+    ui.set_images(model(image_rows(&all, None)));
+    ui.set_progress_text(ss(&st.progress));
+}
+
+pub fn request_refresh(ui: &MainWindow, st: &Shared) {
+    let mut s = st.borrow_mut();
+    if s.refreshing {
+        return;
+    }
+    s.refreshing = true;
+    s.send(Cmd::Refresh);
+    let _ = ui;
+}
+
+fn set_status(ui: &MainWindow, msg: impl AsRef<str>) {
+    ui.set_status(ss(msg));
+}
+
+pub fn wire(ui: &MainWindow, st: &Shared) {
+    let mut opts = vec![ss("All types")];
+    opts.extend(FormFactor::ALL.iter().map(|f| ss(f.label())));
+    ui.set_filter_options(model(opts));
+
+    ui.on_refresh({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                st.borrow_mut().refreshing = false;
+                request_refresh(&ui, &st);
+            }
+        }
+    });
+    ui.on_search_changed({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move |t| {
+            st.borrow_mut().search = t.to_string();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_vms(model(vm_rows(&st.borrow())));
+            }
+        }
+    });
+    ui.on_filter_changed({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move |i| {
+            st.borrow_mut().filter = i.max(0) as usize;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_vms(model(vm_rows(&st.borrow())));
+            }
+        }
+    });
+    ui.on_launch({
+        let st = st.clone();
+        move |name, mode| {
+            let opts = LaunchOptions { cold_boot: mode == 1, wipe_data: mode == 2, snapshot: None };
+            st.borrow().send(Cmd::Launch(name.to_string(), opts));
+        }
+    });
+    ui.on_halt({
+        let st = st.clone();
+        move |name| {
+            let s = st.borrow();
+            if let Some(serial) = s.avd(&name).and_then(|v| v.running_serial.clone()) {
+                s.send(Cmd::Stop(serial));
+            }
+        }
+    });
+    ui.on_more({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move |name, action| {
+            if let Some(ui) = weak.upgrade() {
+                more_action(&ui, &st, name.as_str(), action.as_str());
+            }
+        }
+    });
+    ui.on_disconnect({
+        let st = st.clone();
+        move |serial| st.borrow().send(Cmd::Disconnect(serial.to_string()))
+    });
+    ui.on_list_images({
+        let st = st.clone();
+        move || st.borrow().send(Cmd::ListImages)
+    });
+    ui.on_install_image({
+        let st = st.clone();
+        move |pkg| {
+            st.borrow_mut().progress.clear();
+            st.borrow().send(Cmd::InstallImage(pkg.to_string()));
+        }
+    });
+    ui.on_pair({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                st.borrow().send(Cmd::Pair(ui.get_pair_addr().trim().to_string(), ui.get_pair_code().trim().to_string()));
+            }
+        }
+    });
+    ui.on_connect({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                st.borrow().send(Cmd::Connect(ui.get_connect_addr().trim().to_string()));
+            }
+        }
+    });
+    ui.on_create_device({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                open_wizard(&ui, &st);
+            }
+        }
+    });
+    ui.on_open_setup({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                open_setup(&ui, &st);
+            }
+        }
+    });
+}
+
+fn more_action(ui: &MainWindow, st: &Shared, name: &str, action: &str) {
+    match action {
+        "disk" => {
+            let dir = st.borrow().avd(name).map(|v| v.avd.dir.clone());
+            if let Some(dir) = dir {
+                let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+                use devman_core::CommandRunner;
+                if let Err(e) = st.borrow().runner.spawn_detached(std::path::Path::new(prog), &[dir.display().to_string()], None) {
+                    set_status(ui, format!("エラー: フォルダを開けません: {e}"));
+                }
+            }
+        }
+        "details" => open_details(st, name),
+        "edit" => open_edit(st, name),
+        "duplicate" => open_duplicate(ui, st, name),
+        "snapshots" => {
+            open_snapshots(st, name);
+            st.borrow().send(Cmd::Snapshots(name.to_string()));
+        }
+        "logs" => open_log(st, name),
+        "delete" => open_delete(ui, st, name),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------- events
+
+pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
+    match ev {
+        Event::Refreshed { virtuals, physical, adb_error } => {
+            let wanted: Vec<String> = {
+                let mut s = st.borrow_mut();
+                s.virtuals = virtuals;
+                s.physical = physical;
+                s.refreshing = false;
+                let wanted: Vec<String> = s
+                    .physical
+                    .iter()
+                    .filter(|d| !d.is_emulator() && d.state == DeviceState::Device && !s.props_requested.contains(&d.serial))
+                    .map(|d| d.serial.clone())
+                    .collect();
+                s.props_requested.extend(wanted.iter().cloned());
+                wanted
+            };
+            ui.set_adb_error(ss(adb_error.unwrap_or_default()));
+            for serial in wanted {
+                st.borrow().send(Cmd::DeviceProps(serial));
+            }
+            refresh_lists(ui, &st.borrow());
+        }
+        Event::Status(s) => {
+            set_status(ui, s);
+            st.borrow_mut().refreshing = false;
+            request_refresh(ui, st);
+        }
+        Event::Error(e) => {
+            st.borrow_mut().refreshing = false;
+            set_status(ui, format!("エラー: {e}"));
+            if let Some(sc) = &mut st.borrow_mut().setup {
+                if sc.win.get_loading() {
+                    sc.win.set_loading(false);
+                    sc.win.set_error(ss(&e));
+                }
+            }
+        }
+        Event::Snapshots(name, list) => {
+            let s = st.borrow();
+            if let Some(sc) = s.snaps.as_ref().filter(|c| c.name == name) {
+                sc.win.set_snapshots(model(list.iter().map(ss).collect()));
+            }
+        }
+        Event::Defs(d) => {
+            st.borrow_mut().defs = d;
+            wizard_refresh(&mut st.borrow_mut());
+        }
+        Event::Images(i) => {
+            {
+                let mut s = st.borrow_mut();
+                s.images = i;
+                wizard_refresh(&mut s);
+            }
+            refresh_lists(ui, &st.borrow());
+        }
+        Event::Progress(l) => {
+            let mut s = st.borrow_mut();
+            s.progress = l;
+            ui.set_progress_text(ss(&s.progress));
+            wizard_refresh(&mut s);
+        }
+        Event::Props(serial, p) => {
+            st.borrow_mut().props.insert(serial, p);
+            ui.set_phys(model(phys_rows(&st.borrow())));
+        }
+        Event::SetupInfo { manifest, jdk } => setup_info(st, manifest, jdk),
+        Event::SetupProgress { label, done, total } => {
+            if let Some(sc) = &st.borrow().setup {
+                let frac = total.filter(|t| *t > 0).map(|t| done as f32 / t as f32).unwrap_or(-1.0);
+                sc.win.set_progress(frac);
+                sc.win.set_progress_label(ss(format!("{label}: {:.0} MB", done as f64 / 1_048_576.0)));
+            }
+        }
+        Event::SetupLog(l) => {
+            if let Some(sc) = &mut st.borrow_mut().setup {
+                sc.log.push(l);
+                if sc.log.len() > 200 {
+                    sc.log.remove(0);
+                }
+                sc.win.set_progress(-1.0);
+                sc.win.set_progress_label(ss(sc.log.last().cloned().unwrap_or_default()));
+                sc.win.set_log(ss(sc.log.join("\n")));
+            }
+        }
+        Event::SetupDone(res) => {
+            let mut s = st.borrow_mut();
+            match res {
+                Ok(()) => {
+                    let root = s.sdk_install_dir();
+                    let diag = Diagnostics::detect(root.as_deref(), &s.env);
+                    s.bridge = Arc::new(s.bridge.rebuild(diag));
+                    s.java_missing = java_missing_for(&s.env);
+                    if let Some(sc) = &mut s.setup {
+                        sc.log.push("セットアップが完了しました。".into());
+                        sc.win.set_log(ss(sc.log.join("\n")));
+                        sc.win.set_running(false);
+                        sc.win.set_done(true);
+                    }
+                    sync_diagnostics(ui, &s);
+                    set_status(ui, "SDK をセットアップしました");
+                }
+                Err(e) => {
+                    if let Some(sc) = &s.setup {
+                        sc.win.set_running(false);
+                        sc.win.set_error(ss(&e));
+                    }
+                    set_status(ui, format!("エラー: {e}"));
+                }
+            }
+            s.refreshing = false;
+            drop(s);
+            request_refresh(ui, st);
+        }
+    }
+}
+
+// --------------------------------------------------------------------- dialogs
+
+fn open_details(st: &Shared, name: &str) {
+    let mut s = st.borrow_mut();
+    let Some(v) = s.avd(name).cloned() else { return };
+    let a = &v.avd;
+    let kv = |k: &str, v: String| KV { k: ss(k), v: ss(v) };
+    let win = DetailsDialog::new().expect("dialog");
+    win.set_heading(ss(format!("Details: {}", a.display_name)));
+    win.set_summary(model(vec![
+        kv("Name", a.name.clone()),
+        kv("Type", a.form_factor.label().into()),
+        kv("API", a.api.as_deref().map(api_label).unwrap_or_else(|| "?".into())),
+        kv("ABI", a.abi.clone().unwrap_or_default()),
+        kv("Device", a.device.clone().unwrap_or_default()),
+        kv("System image tag", a.tag.clone().unwrap_or_default()),
+        kv("Play Store", if a.play_store { "Yes" } else { "No" }.into()),
+        kv("Size on disk", format_size(a.disk_size)),
+        kv("Location", a.dir.display().to_string()),
+        kv("Status", v.running_serial.clone().unwrap_or_else(|| "停止中".into())),
+    ]));
+    win.set_config(model(a.config.iter().map(|(k, v)| kv(k, v.clone())).collect()));
+    win.on_dismiss({
+        let st = st.clone();
+        move || {
+            if let Some(w) = st.borrow_mut().details.take() {
+                let _ = w.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    s.details = Some(win);
+}
+
+fn open_edit(st: &Shared, name: &str) {
+    let mut s = st.borrow_mut();
+    let Some(v) = s.avd(name) else { return };
+    let fields = fields_from(&v.avd.config);
+    let win = EditDialog::new().expect("dialog");
+    win.set_heading(ss(format!("Edit: {name}")));
+    win.set_fields(fields_model(&fields));
+    win.on_field_edited({
+        let st = st.clone();
+        move |i, v| {
+            if let Some(e) = &mut st.borrow_mut().edit {
+                if let Some(f) = e.fields.get_mut(i as usize) {
+                    f.value = v.to_string();
+                }
+            }
+        }
+    });
+    win.on_save({
+        let st = st.clone();
+        move || {
+            if let Some(e) = st.borrow_mut().edit.take() {
+                st.borrow().send(Cmd::UpdateConfig(e.name.clone(), fields_to_map(&e.fields)));
+                let _ = e.win.hide();
+            }
+        }
+    });
+    win.on_cancel({
+        let st = st.clone();
+        move || {
+            if let Some(e) = st.borrow_mut().edit.take() {
+                let _ = e.win.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    s.edit = Some(EditCtx { win, name: name.to_string(), fields });
+}
+
+fn show_prompt(st: &Shared, heading: &str, message: &str, input: Option<&str>, ok: &str, danger: bool, on_ok: impl Fn(String) + 'static) {
+    let win = PromptDialog::new().expect("dialog");
+    win.set_heading(ss(heading));
+    win.set_message(ss(message));
+    win.set_has_input(input.is_some());
+    win.set_input(ss(input.unwrap_or("")));
+    win.set_ok_text(ss(ok));
+    win.set_danger(danger);
+    win.on_accepted({
+        let st = st.clone();
+        move |text| {
+            on_ok(text.to_string());
+            if let Some(w) = st.borrow_mut().prompt.take() {
+                let _ = w.hide();
+            }
+        }
+    });
+    win.on_cancelled({
+        let st = st.clone();
+        move || {
+            if let Some(w) = st.borrow_mut().prompt.take() {
+                let _ = w.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    st.borrow_mut().prompt = Some(win);
+}
+
+fn open_duplicate(_ui: &MainWindow, st: &Shared, name: &str) {
+    let src = name.to_string();
+    let st2 = st.clone();
+    show_prompt(st, "AVD を複製", &format!("複製元: {name}\n新しい名前（英数字 . _ -）"), Some(&format!("{name}_copy")), "複製", false, move |dst| {
+        st2.borrow().send(Cmd::Duplicate(src.clone(), dst.trim().to_string()));
+    });
+}
+
+fn open_delete(_ui: &MainWindow, st: &Shared, name: &str) {
+    let n = name.to_string();
+    let st2 = st.clone();
+    show_prompt(st, "削除の確認", &format!("{name} を削除します。元に戻せません。"), None, "削除", true, move |_| {
+        st2.borrow().send(Cmd::Delete(n.clone()));
+    });
+}
+
+fn open_snapshots(st: &Shared, name: &str) {
+    let win = SnapshotsDialog::new().expect("dialog");
+    win.set_heading(ss(format!("Snapshots: {name}")));
+    win.on_boot({
+        let (st, name) = (st.clone(), name.to_string());
+        move |snap| st.borrow().send(Cmd::Launch(name.clone(), LaunchOptions { snapshot: Some(snap.to_string()), ..Default::default() }))
+    });
+    win.on_remove({
+        let (st, name) = (st.clone(), name.to_string());
+        move |snap| st.borrow().send(Cmd::DeleteSnapshot(name.clone(), snap.to_string()))
+    });
+    win.on_dismiss({
+        let st = st.clone();
+        move || {
+            if let Some(c) = st.borrow_mut().snaps.take() {
+                let _ = c.win.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    st.borrow_mut().snaps = Some(SnapCtx { win, name: name.to_string() });
+}
+
+fn read_log_tail(st: &State, name: &str) -> String {
+    let path = st.bridge.log_path(name);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => {
+            let lines: Vec<&str> = t.lines().collect();
+            lines[lines.len().saturating_sub(300)..].join("\n")
+        }
+        Err(_) => "（ログがありません。devman から起動すると記録されます）".into(),
+    }
+}
+
+fn open_log(st: &Shared, name: &str) {
+    let win = LogDialog::new().expect("dialog");
+    win.set_heading(ss(format!("Logs: {name}")));
+    win.set_text(ss(read_log_tail(&st.borrow(), name)));
+    win.on_reload({
+        let (st, name, weak) = (st.clone(), name.to_string(), win.as_weak());
+        move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_text(ss(read_log_tail(&st.borrow(), &name)));
+            }
+        }
+    });
+    win.on_dismiss({
+        let st = st.clone();
+        move || {
+            if let Some(c) = st.borrow_mut().log.take() {
+                let _ = c.win.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    st.borrow_mut().log = Some(LogCtx { win });
+}
+
+// ----------------------------------------------------------------------- setup
+
+fn open_setup(_ui: &MainWindow, st: &Shared) {
+    let win = SetupDialog::new().expect("dialog");
+    {
+        let s = st.borrow();
+        win.set_destination(ss(s.sdk_install_dir().map(|p| p.display().to_string()).unwrap_or_default()));
+        win.set_loading(true);
+        win.set_needs_jdk(s.java_missing);
+    }
+    win.on_begin({
+        let st = st.clone();
+        move || {
+            let mut s = st.borrow_mut();
+            let (Some(sdk_root), Some(jdk_dir)) = (s.sdk_install_dir(), s.env.bundled_jdk_dir()) else { return };
+            let runner = s.runner.clone();
+            let tx = s.tx.clone();
+            if let Some(sc) = &mut s.setup {
+                let Some((manifest, jdk)) = sc.info.clone() else { return };
+                // Both licenses must have been accepted individually in the dialog.
+                if !sc.win.get_sdk_accepted() || (jdk.is_some() && !sc.win.get_jdk_accepted()) {
+                    return;
+                }
+                sc.win.set_running(true);
+                sc.win.set_error(ss(""));
+                worker::spawn_setup(SetupJob { runner, manifest, jdk, sdk_root, jdk_dir }, tx);
+            }
+        }
+    });
+    win.on_dismiss({
+        let st = st.clone();
+        move || {
+            if let Some(c) = st.borrow_mut().setup.take() {
+                let _ = c.win.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    let need_jdk = st.borrow().java_missing;
+    st.borrow_mut().setup = Some(SetupCtx { win, info: None, log: vec![] });
+    st.borrow().send(Cmd::FetchSetupInfo { need_jdk });
+}
+
+fn setup_info(st: &Shared, manifest: Manifest, jdk: Option<JdkPackage>) {
+    let mut s = st.borrow_mut();
+    let Some(sc) = &mut s.setup else { return };
+    let mb = |n: u64| n as f64 / 1_048_576.0;
+    sc.win.set_loading(false);
+    sc.win.set_has_info(true);
+    sc.win.set_license(ss(&manifest.license_text));
+    sc.win.set_sdk_summary(ss(format!("Command-line Tools（約 {:.0} MB）、platform-tools、emulator を導入します", mb(manifest.cmdline_tools.size))));
+    sc.win.set_needs_jdk(jdk.is_some());
+    if let Some(j) = &jdk {
+        sc.win.set_jdk_summary(ss(format!("Eclipse Temurin（OpenJDK）{}（約 {:.0} MB）をデータフォルダの jdk に導入します", installer::JDK_VERSION, mb(j.size))));
+        sc.win.set_jdk_license(ss(installer::JDK_NOTICE));
+    }
+    sc.info = Some((manifest, jdk));
+}
+
+// ---------------------------------------------------------------------- wizard
+
+fn open_wizard(_ui: &MainWindow, st: &Shared) {
+    let win = WizardDialog::new().expect("dialog");
+    win.set_categories(model(FormFactor::ALL.iter().map(|f| ss(f.label())).collect()));
+    macro_rules! on {
+        ($setter:ident, |$($a:ident),*| $body:expr) => {{
+            let st = st.clone();
+            win.$setter(move |$($a),*| {
+                let mut s = st.borrow_mut();
+                if let Some(w) = &mut s.wizard {
+                    $body(w);
+                }
+                wizard_refresh(&mut s);
+            });
+        }};
+    }
+    on!(on_category_changed, |i| |w: &mut WizardCtx| {
+        w.category = i;
+        w.device = None;
+    });
+    on!(on_search_changed, |t| |w: &mut WizardCtx| w.search = t.to_string());
+    {
+        let st = st.clone();
+        win.on_select_def(move |i| {
+            let mut s = st.borrow_mut();
+            if let Some(w) = &mut s.wizard {
+                w.device = w.visible_defs.get(i as usize).copied();
+            }
+            wizard_refresh(&mut s);
+        });
+    }
+    on!(on_image_tab_changed, |i| |w: &mut WizardCtx| {
+        w.image_tab = i;
+        w.image = None;
+    });
+    {
+        let st = st.clone();
+        win.on_select_image(move |i| {
+            let mut s = st.borrow_mut();
+            let pkg = s.wizard.as_ref().and_then(|w| w.visible_images.get(i as usize).copied()).and_then(|idx| s.images.get(idx)).map(|im| im.package.clone());
+            if let Some(w) = &mut s.wizard {
+                w.image = pkg;
+            }
+            wizard_refresh(&mut s);
+        });
+    }
+    {
+        let st = st.clone();
+        win.on_download_image(move |pkg| {
+            st.borrow_mut().progress.clear();
+            st.borrow().send(Cmd::InstallImage(pkg.to_string()));
+        });
+    }
+    on!(on_name_edited, |t| |w: &mut WizardCtx| w.name = t.to_string());
+    {
+        let st = st.clone();
+        win.on_field_edited(move |i, v| {
+            if let Some(w) = &mut st.borrow_mut().wizard {
+                if let Some(f) = w.fields.get_mut(i as usize) {
+                    f.value = v.to_string();
+                }
+            }
+        });
+    }
+    on!(on_previous, | | |w: &mut WizardCtx| w.step = (w.step - 1).max(0));
+    {
+        let st = st.clone();
+        win.on_next(move || {
+            let mut s = st.borrow_mut();
+            let defs = s.defs.clone();
+            if let Some(w) = &mut s.wizard {
+                w.step += 1;
+                if w.step == 1 {
+                    w.image = None;
+                }
+                if w.step == 2 {
+                    let dev = w.device.and_then(|i| defs.get(i));
+                    let api = w.image.as_deref().and_then(|p| p.split(';').nth(1)).unwrap_or("").trim_start_matches("android-").to_string();
+                    if w.name.is_empty() {
+                        let base = dev.map(|d| d.id.clone()).unwrap_or_else(|| "device".into());
+                        w.name = format!("{base}_API_{api}");
+                    }
+                    if w.fields.is_empty() {
+                        w.fields = fields_from(&BTreeMap::new());
+                        w.fields_pushed = false;
+                    }
+                }
+            }
+            wizard_refresh(&mut s);
+        });
+    }
+    {
+        let st = st.clone();
+        win.on_finish(move || {
+            let mut s = st.borrow_mut();
+            let defs = s.defs.clone();
+            if let Some(w) = s.wizard.take() {
+                s.send(Cmd::CreateAvd {
+                    name: w.name.trim().to_string(),
+                    image: w.image.clone().unwrap_or_default(),
+                    device: w.device.and_then(|i| defs.get(i)).map(|d| d.id.clone()).unwrap_or_default(),
+                    extra: fields_to_map(&w.fields),
+                });
+                let _ = w.win.hide();
+            }
+        });
+    }
+    {
+        let st = st.clone();
+        win.on_cancel(move || {
+            if let Some(w) = st.borrow_mut().wizard.take() {
+                let _ = w.win.hide();
+            }
+        });
+    }
+    let _ = win.show();
+    {
+        let mut s = st.borrow_mut();
+        s.wizard = Some(WizardCtx {
+            win,
+            step: 0,
+            category: 0,
+            search: String::new(),
+            device: None,
+            image_tab: 0,
+            image: None,
+            name: String::new(),
+            fields: vec![],
+            fields_pushed: false,
+            visible_defs: vec![],
+            visible_images: vec![],
+        });
+        wizard_refresh(&mut s);
+    }
+    st.borrow().send(Cmd::LoadWizardData);
+}
+
+/// Push wizard state (filtered lists, flags) into the dialog.
+fn wizard_refresh(s: &mut State) {
+    let State { wizard, defs, images, progress, .. } = s;
+    let Some(w) = wizard else { return };
+    let category = FormFactor::ALL.get(w.category.max(0) as usize).copied().unwrap_or_default();
+    let q = w.search.to_lowercase();
+
+    w.visible_defs = defs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.form_factor() == category && (q.is_empty() || d.name.to_lowercase().contains(&q)))
+        .map(|(i, _)| i)
+        .collect();
+    w.win.set_defs(model(
+        w.visible_defs
+            .iter()
+            .map(|&i| DefRow { name: ss(&defs[i].name), oem: ss(&defs[i].oem), selected: w.device == Some(i) })
+            .collect(),
+    ));
+    w.win.set_defs_note(ss(if defs.is_empty() { "デバイス定義を読み込み中…（avdmanager と Java が必要です）" } else { "" }));
+
+    let form = w.device.and_then(|i| defs.get(i)).map(|d| d.form_factor()).unwrap_or(FormFactor::Phone);
+    let mut vis: Vec<usize> = images
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.suits(form))
+        .filter(|(_, i)| match w.image_tab {
+            0 => i.abi == host_abi() && matches!(i.tag.as_str(), "google_apis" | "google_apis_playstore" | "android-tv" | "android-wear"),
+            1 => i.abi.starts_with("x86"),
+            _ => !i.abi.starts_with("x86"),
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    vis.sort_by_key(|&idx| std::cmp::Reverse(images[idx].api_number()));
+    w.visible_images = vis;
+    let shown: Vec<&SystemImage> = w.visible_images.iter().map(|&i| &images[i]).collect();
+    w.win.set_images(model(image_rows(&shown, w.image.as_deref())));
+    w.win.set_images_note(ss(if images.is_empty() { "システムイメージ一覧を読み込み中…（sdkmanager と Java が必要です）" } else { "" }));
+    w.win.set_progress_text(ss(progress.as_str()));
+
+    w.win.set_step(w.step);
+    w.win.set_category(w.category);
+    w.win.set_image_tab(w.image_tab);
+    w.win.set_name(ss(&w.name));
+    w.win.set_hardware(ss(w.device.and_then(|i| defs.get(i)).map(|d| d.name.as_str()).unwrap_or("-")));
+    w.win.set_image_label(ss(w.image.as_deref().unwrap_or("-")));
+    // Replacing the model while the user types would reset the inputs, so push once.
+    if w.step == 2 && !w.fields_pushed {
+        w.win.set_fields(fields_model(&w.fields));
+        w.fields_pushed = true;
+    }
+    w.win.set_can_next(match w.step {
+        0 => w.device.is_some(),
+        1 => w.image.is_some(),
+        _ => !w.name.trim().is_empty(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devman_core::Avd;
+
+    fn setup() -> (MainWindow, Shared, std::sync::mpsc::Receiver<Event>) {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = std::env::temp_dir().join(format!("devman-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = Env::for_test(&[("ANDROID_AVD_HOME", dir.to_str().unwrap())], None, None).with_bundled_sdk(dir.join("sdk"));
+        let diag = Diagnostics::detect_for(Some(&dir), &env, false);
+        let runner = Arc::new(SystemRunner::default());
+        let bridge = Arc::new(SdkBridge::new(diag, dir.join("logs"), runner.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = MainWindow::new().unwrap();
+        let st = Rc::new(RefCell::new(State::new(bridge, runner, env, tx)));
+        wire(&ui, &st);
+        sync_diagnostics(&ui, &st.borrow());
+        (ui, st, rx)
+    }
+
+    fn sample_avd(name: &str, tag: &str) -> VirtualDevice {
+        let cfg: BTreeMap<String, String> = [("hw.ramSize", "2048"), ("hw.lcd.width", "1080"), ("hw.lcd.height", "2400"), ("abi.type", "x86_64"), ("tag.id", tag)]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        VirtualDevice { avd: Avd::from_parts(name, std::env::temp_dir(), &BTreeMap::new(), cfg), running_serial: None }
+    }
+
+    #[test]
+    fn lists_filter_and_dialogs() {
+        let (ui, st, _rx) = setup();
+        assert!(ui.get_setup_needed());
+        handle_event(
+            &ui,
+            &st,
+            Event::Refreshed {
+                virtuals: vec![sample_avd("Pixel_7", "google_apis"), sample_avd("TV_1", "android-tv")],
+                physical: vec![AdbDevice { serial: "R5:5555".into(), state: DeviceState::Device, raw_state: "device".into(), model: Some("SM".into()), product: None, device: None, transport_id: None }],
+                adb_error: None,
+            },
+        );
+        use slint::Model;
+        assert_eq!(ui.get_vms().row_count(), 2);
+        assert_eq!(ui.get_phys().row_count(), 1);
+        ui.invoke_search_changed("tv".into());
+        assert_eq!(ui.get_vms().row_count(), 1);
+        ui.invoke_search_changed("".into());
+        ui.invoke_filter_changed(1); // Phone
+        assert_eq!(ui.get_vms().row_count(), 1);
+
+        ui.invoke_more("Pixel_7".into(), "details".into());
+        assert!(st.borrow().details.is_some());
+        ui.invoke_more("Pixel_7".into(), "edit".into());
+        assert!(st.borrow().edit.is_some());
+        ui.invoke_more("Pixel_7".into(), "duplicate".into());
+        ui.invoke_more("Pixel_7".into(), "delete".into());
+        ui.invoke_more("Pixel_7".into(), "snapshots".into());
+        ui.invoke_more("Pixel_7".into(), "logs".into());
+        assert!(st.borrow().log.is_some());
+    }
+
+    #[test]
+    fn wizard_flow_and_setup_dialog() {
+        let (ui, st, rx) = setup();
+        ui.invoke_create_device();
+        handle_event(&ui, &st, Event::Defs(vec![DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into(), oem: "Google".into(), tag: String::new() }]));
+        handle_event(
+            &ui,
+            &st,
+            Event::Images(vec![SystemImage { package: "system-images;android-34;google_apis;x86_64".into(), api: "34".into(), tag: "google_apis".into(), abi: "x86_64".into(), description: String::new(), installed: true }]),
+        );
+        // Clone the handle: callbacks borrow the shared state mutably.
+        let win = st.borrow().wizard.as_ref().unwrap().win.clone_strong();
+        use slint::Model;
+        assert_eq!(win.get_defs().row_count(), 1);
+        assert!(!win.get_can_next());
+        win.invoke_select_def(0);
+        assert!(win.get_can_next());
+        win.invoke_next();
+        assert_eq!(win.get_step(), 1);
+        win.invoke_select_image(0);
+        assert!(win.get_can_next());
+        win.invoke_next();
+        assert_eq!(win.get_name(), "pixel_7_API_34");
+        win.invoke_finish();
+        assert!(st.borrow().wizard.is_none());
+        drop(rx);
+
+        ui.invoke_open_setup();
+        let manifest = Manifest { license_text: "license".into(), cmdline_tools: installer::Archive { url: "u".into(), size: 10 << 20, sha1: "s".into() } };
+        handle_event(&ui, &st, Event::SetupInfo { manifest, jdk: None });
+        let s = st.borrow();
+        let sc = s.setup.as_ref().unwrap();
+        assert!(sc.win.get_has_info());
+        assert!(!sc.win.get_sdk_accepted(), "SDK license must be accepted explicitly");
+    }
+}
+
+/// Renders the windows with the software renderer to PNG files for visual review.
+/// Run: SNAP_DIR=/some/dir cargo test -p devman-ui snapshot -- --ignored
+#[cfg(test)]
+mod snapshot {
+    use super::*;
+    use devman_core::Avd;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+    use slint::{PhysicalSize, Rgb8Pixel};
+
+    thread_local! {
+        static WINDOWS: RefCell<Vec<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct P;
+    impl Platform for P {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            WINDOWS.with(|l| l.borrow_mut().push(w.clone()));
+            Ok(w)
+        }
+    }
+
+    fn save(dir: &std::path::Path, name: &str, win: &Rc<MinimalSoftwareWindow>, w: u32, h: u32) {
+        win.set_size(PhysicalSize::new(w, h));
+        let mut buf = vec![Rgb8Pixel::new(255, 255, 255); (w * h) as usize];
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            win.draw_if_needed(|r| {
+                r.render(&mut buf, w as usize);
+            });
+        }
+        let mut raw = Vec::with_capacity(buf.len() * 3);
+        for p in &buf {
+            raw.extend_from_slice(&[p.r, p.g, p.b]);
+        }
+        let f = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
+        let mut enc = png::Encoder::new(f, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&raw).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn snapshot() {
+        let dir = std::path::PathBuf::from(std::env::var("SNAP_DIR").expect("SNAP_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        slint::platform::set_platform(Box::new(P)).unwrap();
+        let tmp = std::env::temp_dir().join(format!("devman-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let env = Env::for_test(&[("ANDROID_AVD_HOME", tmp.to_str().unwrap())], None, None).with_bundled_sdk(tmp.join("sdk"));
+        let diag = Diagnostics::detect_for(Some(&tmp), &env, false);
+        let runner = Arc::new(SystemRunner::default());
+        let bridge = Arc::new(SdkBridge::new(diag, tmp.join("logs"), runner.clone()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ui = MainWindow::new().unwrap();
+        let st = Rc::new(RefCell::new(State::new(bridge, runner, env, tx)));
+        wire(&ui, &st);
+        sync_diagnostics(&ui, &st.borrow());
+        let cfg = |tag: &str, dev: &str| -> BTreeMap<String, String> {
+            [("hw.ramSize", "2048"), ("hw.lcd.width", "1080"), ("hw.lcd.height", "2400"), ("hw.lcd.density", "420"), ("abi.type", "x86_64"), ("tag.id", tag), ("hw.device.name", dev), ("image.sysdir.1", "system-images/android-34/google_apis/x86_64/")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut a = Avd::from_parts("Pixel_7_API_34", tmp.clone(), &BTreeMap::new(), cfg("google_apis_playstore", "pixel_7"));
+        a.disk_size = 3_400_000_000;
+        let mut b = Avd::from_parts("Pixel_Tablet_API_35", tmp.clone(), &BTreeMap::new(), cfg("google_apis", "pixel_tablet"));
+        b.disk_size = 2_100_000_000;
+        handle_event(
+            &ui,
+            &st,
+            Event::Refreshed {
+                virtuals: vec![VirtualDevice { avd: a, running_serial: Some("emulator-5554".into()) }, VirtualDevice { avd: b, running_serial: None }],
+                physical: vec![],
+                adb_error: None,
+            },
+        );
+        ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
+        ui.show().unwrap();
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "main-virtual", &wins[0], 1100, 720);
+
+        ui.invoke_create_device();
+        handle_event(&ui, &st, Event::Defs(vec![
+            DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into(), oem: "Google".into(), tag: String::new() },
+            DeviceDefinition { id: "pixel_8".into(), name: "Pixel 8 Pro".into(), oem: "Google".into(), tag: String::new() },
+        ]));
+        let wiz = st.borrow().wizard.as_ref().unwrap().win.clone_strong();
+        wiz.invoke_select_def(0);
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "wizard-1", wins.last().unwrap(), 900, 720);
+
+        ui.invoke_open_setup();
+        let manifest = Manifest { license_text: "Terms and Conditions\n\nThis is the Android Software Development Kit License Agreement\n\n1. Introduction ...".into(), cmdline_tools: installer::Archive { url: "u".into(), size: 148 << 20, sha1: "s".into() } };
+        let jdk = JdkPackage { name: "x.zip".into(), url: "u".into(), sha256: "s".into(), size: 190 << 20 };
+        handle_event(&ui, &st, Event::SetupInfo { manifest, jdk: Some(jdk) });
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "setup", wins.last().unwrap(), 760, 700);
+    }
+}

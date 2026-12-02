@@ -1,0 +1,815 @@
+import { Button, LineEdit, ComboBox, TabWidget, ListView, CheckBox, TextEdit, ProgressIndicator, ScrollView, Palette } from "std-widgets.slint";
+
+export struct VmRow {
+    name: string,
+    title: string,
+    subtitle: string,
+    kind: string,
+    api: string,
+    abi: string,
+    size: string,
+    running: bool,
+}
+
+export struct PhysRow {
+    title: string,
+    serial: string,
+    android: string,
+    status: string,
+    /// 0 = ok, 1 = warning, 2 = error, 3 = neutral
+    status-kind: int,
+    can-disconnect: bool,
+}
+
+export struct DefRow {
+    name: string,
+    oem: string,
+    selected: bool,
+}
+
+export struct ImageRow {
+    release: string,
+    api: string,
+    abi: string,
+    target: string,
+    installed: bool,
+    selected: bool,
+    package: string,
+}
+
+export struct FieldRow {
+    label: string,
+    value: string,
+    choices: [string],
+}
+
+export struct KV {
+    k: string,
+    v: string,
+}
+
+global Style {
+    out property <string> font: "Meiryo UI";
+    out property <length> gap: 14px;
+    out property <length> pad: 24px;
+    out property <color> ok: Palette.color-scheme == ColorScheme.dark ? #5ad282 : #14823c;
+    out property <color> warn: Palette.color-scheme == ColorScheme.dark ? #ffb454 : #b35c00;
+    out property <color> err: Palette.color-scheme == ColorScheme.dark ? #ff7b72 : #c62828;
+    out property <color> card: Palette.color-scheme == ColorScheme.dark ? #ffffff10 : #00000008;
+    out property <color> line: Palette.color-scheme == ColorScheme.dark ? #ffffff22 : #00000022;
+}
+
+component Header inherits Text {
+    font-weight: 700;
+    color: Palette.foreground.with-alpha(0.7);
+    overflow: elide;
+}
+
+component Dot inherits Rectangle {
+    in property <color> c;
+    width: 12px;
+    height: 12px;
+    border-radius: 6px;
+    background: c;
+}
+
+// ---------------------------------------------------------------- main window
+export component MainWindow inherits Window {
+    title: "devman";
+    default-font-family: Style.font;
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 860px;
+    min-height: 520px;
+
+    in property <bool> setup-needed;
+    in property <string> setup-missing;
+    in property <string> diag-text;
+    in property <string> status;
+    in property <string> adb-error;
+    in property <[VmRow]> vms;
+    in property <[PhysRow]> phys;
+    in property <[ImageRow]> images;
+    in property <[string]> filter-options: ["All types"];
+    in property <string> progress-text;
+    in-out property <string> search;
+    in-out property <string> pair-addr;
+    in-out property <string> pair-code;
+    in-out property <string> connect-addr;
+    in-out property <bool> diag-open: false;
+
+    callback open-setup();
+    callback create-device();
+    callback refresh();
+    callback filter-changed(int);
+    callback search-changed(string);
+    callback launch(string, int);
+    callback halt(string);
+    callback more(string, string);
+    callback disconnect(string);
+    callback list-images();
+    callback install-image(string);
+    callback pair();
+    callback connect();
+
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+
+        if root.setup-needed: Rectangle {
+            background: Style.card;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Style.line;
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 16px;
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    Text { text: "セットアップが必要です"; font-size: 16px; font-weight: 700; }
+                    Text { text: "見つからないもの: " + root.setup-missing; color: Style.warn; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "ダウンロードしてセットアップ…";
+                        primary: true;
+                        clicked => { root.open-setup(); }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.diag-open ? "▼ 診断の詳細" : "▶ 診断の詳細";
+                color: Palette.foreground.with-alpha(0.7);
+                TouchArea { clicked => { root.diag-open = !root.diag-open; } }
+            }
+        }
+        if root.diag-open: Text {
+            text: root.diag-text;
+            wrap: word-wrap;
+            font-family: "Consolas";
+            font-size: 12px;
+        }
+
+        TabWidget {
+            vertical-stretch: 1;
+
+            Tab {
+                title: "Virtual";
+                VerticalLayout {
+                    padding-top: 16px;
+                    spacing: Style.gap;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button { text: "＋ Create Device"; primary: true; clicked => { root.create-device(); } }
+                        Button { text: "↻ 更新"; clicked => { root.refresh(); } }
+                        LineEdit {
+                            placeholder-text: "検索";
+                            text <=> root.search;
+                            horizontal-stretch: 1;
+                            edited(t) => { root.search-changed(t); }
+                        }
+                        ComboBox {
+                            model: root.filter-options;
+                            width: 160px;
+                            selected(v) => { root.filter-changed(self.current-index); }
+                        }
+                    }
+                    // column header
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Rectangle { width: 16px; }
+                        Header { text: "Device"; horizontal-stretch: 1; }
+                        Header { text: "Type"; width: 90px; }
+                        Header { text: "API"; width: 210px; }
+                        Header { text: "ABI"; width: 90px; }
+                        Header { text: "Size on Disk"; width: 100px; }
+                        Header { text: "Actions"; width: 130px; }
+                    }
+                    if root.vms.length == 0: Text {
+                        text: "条件に合う仮想デバイスがありません。「Create Device」から作成できます。";
+                        color: Palette.foreground.with-alpha(0.7);
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for vm[idx] in root.vms: Rectangle {
+                            height: 68px;
+                            background: mod(idx, 2) == 0 ? Style.card : transparent;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
+                                VerticalLayout { alignment: center; Dot { c: vm.running ? Style.ok : Palette.foreground.with-alpha(0.35); } }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    Text { text: vm.title; font-weight: 700; overflow: elide; }
+                                    Text { text: vm.subtitle; font-size: 12px; color: Palette.foreground.with-alpha(0.65); overflow: elide; }
+                                }
+                                Text { text: vm.kind; width: 90px; vertical-alignment: center; overflow: elide; }
+                                Text { text: vm.api; width: 210px; vertical-alignment: center; overflow: elide; }
+                                Text { text: vm.abi; width: 90px; vertical-alignment: center; overflow: elide; }
+                                Text { text: vm.size; width: 100px; vertical-alignment: center; }
+                                HorizontalLayout {
+                                    width: 130px;
+                                    spacing: 8px;
+                                    alignment: start;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: vm.running ? "■ 停止" : "▶ 起動";
+                                            clicked => {
+                                                if (vm.running) { root.halt(vm.name); } else { root.launch(vm.name, 0); }
+                                            }
+                                        }
+                                    }
+                                    menu := PopupWindow {
+                                        x: -120px;
+                                        y: 36px;
+                                        width: 190px;
+                                        Rectangle {
+                                            background: Palette.background;
+                                            border-width: 1px;
+                                            border-color: Style.line;
+                                            border-radius: 6px;
+                                            VerticalLayout {
+                                                padding: 6px;
+                                                spacing: 2px;
+                                                if !vm.running: Button { text: "Cold Boot Now"; clicked => { root.launch(vm.name, 1); menu.close(); } }
+                                                if !vm.running: Button { text: "Wipe Data"; clicked => { root.launch(vm.name, 2); menu.close(); } }
+                                                Button { text: "Show on Disk"; clicked => { root.more(vm.name, "disk"); menu.close(); } }
+                                                Button { text: "View Details"; clicked => { root.more(vm.name, "details"); menu.close(); } }
+                                                Button { text: "Edit"; clicked => { root.more(vm.name, "edit"); menu.close(); } }
+                                                Button { text: "Duplicate"; clicked => { root.more(vm.name, "duplicate"); menu.close(); } }
+                                                Button { text: "Snapshots"; clicked => { root.more(vm.name, "snapshots"); menu.close(); } }
+                                                Button { text: "Logs"; clicked => { root.more(vm.name, "logs"); menu.close(); } }
+                                                Button { text: "Delete"; clicked => { root.more(vm.name, "delete"); menu.close(); } }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Button { text: "⋮"; clicked => { menu.show(); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Tab {
+                title: "Physical";
+                VerticalLayout {
+                    padding-top: 16px;
+                    spacing: Style.gap;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button { text: "↻ 更新"; clicked => { root.refresh(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.adb-error != "": Text { text: "adb: " + root.adb-error; color: Style.err; wrap: word-wrap; }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Header { text: "Device"; horizontal-stretch: 1; }
+                        Header { text: "Serial"; width: 200px; }
+                        Header { text: "Android"; width: 150px; }
+                        Header { text: "Status"; width: 220px; }
+                        Header { text: "Actions"; width: 120px; }
+                    }
+                    if root.phys.length == 0: Text {
+                        text: "接続中の物理デバイスはありません。USB デバッグを有効にして接続するか、Wi-Fi タブでペアリングしてください。";
+                        color: Palette.foreground.with-alpha(0.7);
+                        wrap: word-wrap;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for d[idx] in root.phys: Rectangle {
+                            height: 56px;
+                            background: mod(idx, 2) == 0 ? Style.card : transparent;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
+                                Text { text: d.title; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Text { text: d.serial; width: 200px; vertical-alignment: center; overflow: elide; }
+                                Text { text: d.android; width: 150px; vertical-alignment: center; }
+                                Text {
+                                    text: d.status;
+                                    width: 220px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    color: d.status-kind == 0 ? Style.ok : d.status-kind == 1 ? Style.warn : d.status-kind == 2 ? Style.err : Palette.foreground;
+                                }
+                                HorizontalLayout {
+                                    width: 120px;
+                                    alignment: start;
+                                    if d.can-disconnect: VerticalLayout {
+                                        alignment: center;
+                                        Button { text: "Disconnect"; clicked => { root.disconnect(d.serial); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Tab {
+                title: "System Images";
+                VerticalLayout {
+                    padding-top: 16px;
+                    spacing: Style.gap;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button { text: "一覧を読み込む"; clicked => { root.list-images(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Header { text: "Release"; horizontal-stretch: 1; }
+                        Header { text: "API"; width: 70px; }
+                        Header { text: "ABI"; width: 110px; }
+                        Header { text: "Target"; width: 200px; }
+                        Header { text: ""; width: 130px; }
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for im[idx] in root.images: Rectangle {
+                            height: 48px;
+                            background: mod(idx, 2) == 0 ? Style.card : transparent;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
+                                Text { text: im.release; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Text { text: im.api; width: 70px; vertical-alignment: center; }
+                                Text { text: im.abi; width: 110px; vertical-alignment: center; }
+                                Text { text: im.target; width: 200px; vertical-alignment: center; overflow: elide; }
+                                HorizontalLayout {
+                                    width: 130px;
+                                    alignment: start;
+                                    if im.installed: Text { text: "導入済み"; color: Style.ok; vertical-alignment: center; }
+                                    if !im.installed: VerticalLayout {
+                                        alignment: center;
+                                        Button { text: "⬇ Download"; clicked => { root.install-image(im.package); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Text { text: root.progress-text; font-family: "Consolas"; font-size: 12px; overflow: elide; }
+                }
+            }
+
+            Tab {
+                title: "Wi-Fi";
+                VerticalLayout {
+                    padding-top: 16px;
+                    spacing: Style.gap;
+                    alignment: start;
+                    Text { text: "Wi-Fi ペアリング"; font-size: 18px; font-weight: 700; }
+                    Text {
+                        text: "端末の「ワイヤレスデバッグ」→「ペア設定コードによるデバイスのペア設定」の値を入力します。";
+                        wrap: word-wrap;
+                        color: Palette.foreground.with-alpha(0.7);
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        LineEdit { placeholder-text: "host:port"; text <=> root.pair-addr; horizontal-stretch: 1; }
+                        LineEdit { placeholder-text: "ペアリングコード"; text <=> root.pair-code; width: 180px; }
+                        Button { text: "ペアリング"; primary: true; clicked => { root.pair(); } }
+                    }
+                    Rectangle { height: 8px; }
+                    Text { text: "接続"; font-size: 18px; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        LineEdit { placeholder-text: "host:port"; text <=> root.connect-addr; horizontal-stretch: 1; }
+                        Button { text: "接続"; clicked => { root.connect(); } }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Style.line;
+        }
+        Text { text: root.status; color: Palette.foreground.with-alpha(0.8); overflow: elide; }
+    }
+}
+
+// ------------------------------------------------------------------- dialogs
+component FieldEditor inherits VerticalLayout {
+    in property <[FieldRow]> fields;
+    callback edited(int, string);
+    spacing: 10px;
+    for f[i] in root.fields: HorizontalLayout {
+        spacing: 12px;
+        Text { text: f.label; width: 200px; vertical-alignment: center; }
+        if f.choices.length == 0: LineEdit {
+            text: f.value;
+            horizontal-stretch: 1;
+            edited(t) => { root.edited(i, t); }
+        }
+        if f.choices.length > 0: ComboBox {
+            model: f.choices;
+            current-value: f.value;
+            horizontal-stretch: 1;
+            selected(v) => { root.edited(i, v); }
+        }
+    }
+}
+
+export component EditDialog inherits Window {
+    title: "Edit";
+    default-font-family: Style.font;
+    preferred-width: 560px;
+    preferred-height: 640px;
+    in property <string> heading;
+    in property <[FieldRow]> fields;
+    callback field-edited(int, string);
+    callback save();
+    callback cancel();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: root.heading; font-size: 18px; font-weight: 700; overflow: elide; }
+        ScrollView {
+            vertical-stretch: 1;
+            FieldEditor { fields: root.fields; edited(i, v) => { root.field-edited(i, v); } }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            Button { text: "キャンセル"; clicked => { root.cancel(); } }
+            Button { text: "保存"; primary: true; clicked => { root.save(); } }
+        }
+    }
+}
+
+export component DetailsDialog inherits Window {
+    title: "Details";
+    default-font-family: Style.font;
+    preferred-width: 680px;
+    preferred-height: 680px;
+    in property <string> heading;
+    in property <[KV]> summary;
+    in property <[KV]> config;
+    callback dismiss();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: root.heading; font-size: 18px; font-weight: 700; overflow: elide; }
+        for s in root.summary: HorizontalLayout {
+            spacing: 12px;
+            Text { text: s.k; width: 160px; color: Palette.foreground.with-alpha(0.7); }
+            Text { text: s.v; horizontal-stretch: 1; wrap: word-wrap; }
+        }
+        Rectangle { height: 1px; background: Style.line; }
+        Text { text: "config.ini"; font-weight: 700; }
+        ListView {
+            vertical-stretch: 1;
+            for c in root.config: HorizontalLayout {
+                height: 24px;
+                spacing: 12px;
+                Text { text: c.k; width: 240px; font-family: "Consolas"; font-size: 12px; overflow: elide; }
+                Text { text: c.v; horizontal-stretch: 1; font-family: "Consolas"; font-size: 12px; overflow: elide; }
+            }
+        }
+        HorizontalLayout { alignment: end; Button { text: "閉じる"; clicked => { root.dismiss(); } } }
+    }
+}
+
+export component PromptDialog inherits Window {
+    title: "devman";
+    default-font-family: Style.font;
+    preferred-width: 480px;
+    preferred-height: 230px;
+    in property <string> heading;
+    in property <string> message;
+    in property <bool> has-input;
+    in property <string> ok-text: "OK";
+    in property <bool> danger;
+    in-out property <string> input;
+    callback accepted(string);
+    callback cancelled();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: root.heading; font-size: 18px; font-weight: 700; }
+        Text { text: root.message; wrap: word-wrap; color: root.danger ? Style.err : Palette.foreground; }
+        if root.has-input: LineEdit { text <=> root.input; }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            Button { text: "キャンセル"; clicked => { root.cancelled(); } }
+            Button { text: root.ok-text; primary: true; clicked => { root.accepted(root.input); } }
+        }
+    }
+}
+
+export component SnapshotsDialog inherits Window {
+    title: "Snapshots";
+    default-font-family: Style.font;
+    preferred-width: 560px;
+    preferred-height: 420px;
+    in property <string> heading;
+    in property <[string]> snapshots;
+    callback boot(string);
+    callback remove(string);
+    callback dismiss();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: root.heading; font-size: 18px; font-weight: 700; overflow: elide; }
+        if root.snapshots.length == 0: Text { text: "スナップショットはありません。"; color: Palette.foreground.with-alpha(0.7); }
+        ListView {
+            vertical-stretch: 1;
+            for s in root.snapshots: HorizontalLayout {
+                height: 44px;
+                spacing: 10px;
+                Text { text: s; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                Button { text: "この状態で起動"; clicked => { root.boot(s); } }
+                Button { text: "削除"; clicked => { root.remove(s); } }
+            }
+        }
+        HorizontalLayout { alignment: end; Button { text: "閉じる"; clicked => { root.dismiss(); } } }
+    }
+}
+
+export component LogDialog inherits Window {
+    title: "Logs";
+    default-font-family: Style.font;
+    preferred-width: 800px;
+    preferred-height: 520px;
+    in property <string> heading;
+    in property <string> text;
+    callback reload();
+    callback dismiss();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: root.heading; font-size: 18px; font-weight: 700; overflow: elide; }
+        TextEdit { text: root.text; read-only: true; font-size: 12px; vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            Button { text: "再読み込み"; clicked => { root.reload(); } }
+            Button { text: "閉じる"; clicked => { root.dismiss(); } }
+        }
+    }
+}
+
+export component SetupDialog inherits Window {
+    title: "SDK セットアップ";
+    default-font-family: Style.font;
+    preferred-width: 760px;
+    preferred-height: 700px;
+    in property <string> destination;
+    in property <bool> loading;
+    in property <bool> running;
+    in property <bool> done;
+    in property <bool> has-info;
+    in property <string> license;
+    in property <string> error;
+    in property <string> log;
+    in property <float> progress: -1;
+    in property <string> progress-label;
+    in property <bool> needs-jdk;
+    in property <string> sdk-summary;
+    in property <string> jdk-summary;
+    in property <string> jdk-license;
+    in-out property <bool> sdk-accepted;
+    in-out property <bool> jdk-accepted;
+    callback begin();
+    callback dismiss();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: "SDK / JDK のセットアップ"; font-size: 18px; font-weight: 700; }
+        Text { text: "インストール先: " + root.destination; wrap: word-wrap; color: Palette.foreground.with-alpha(0.7); }
+        if root.loading: Text { text: "ライセンス情報を取得中…"; }
+        if root.error != "": Text { text: "エラー: " + root.error; color: Style.err; wrap: word-wrap; }
+        if root.has-info: Text { text: "① Android SDK  " + root.sdk-summary; font-weight: 700; wrap: word-wrap; }
+        if root.has-info: TextEdit { text: root.license; read-only: true; font-size: 12px; vertical-stretch: 1; }
+        if root.has-info: CheckBox {
+            text: "Android Software Development Kit License Agreement に同意します";
+            checked <=> root.sdk-accepted;
+            enabled: !root.running && !root.done;
+        }
+        if root.has-info && root.needs-jdk: Text { text: "② JDK  " + root.jdk-summary; font-weight: 700; wrap: word-wrap; }
+        if root.has-info && root.needs-jdk: TextEdit { text: root.jdk-license; read-only: true; font-size: 12px; height: 110px; }
+        if root.has-info && root.needs-jdk: CheckBox {
+            text: "Eclipse Temurin (OpenJDK) のライセンス（GPLv2 + Classpath Exception）に同意します";
+            checked <=> root.jdk-accepted;
+            enabled: !root.running && !root.done;
+        }
+        if root.running: Text { text: root.progress-label; }
+        if root.running: ProgressIndicator { progress: root.progress < 0 ? 0 : root.progress; indeterminate: root.progress < 0; }
+        if root.log != "": TextEdit { text: root.log; read-only: true; font-size: 12px; height: 140px; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            Button {
+                text: "ダウンロードしてインストール";
+                primary: true;
+                enabled: root.has-info && root.sdk-accepted && (!root.needs-jdk || root.jdk-accepted) && !root.running && !root.done;
+                clicked => { root.begin(); }
+            }
+            Button { text: "閉じる"; enabled: !root.running; clicked => { root.dismiss(); } }
+        }
+    }
+}
+
+export component WizardDialog inherits Window {
+    title: "Create Device";
+    default-font-family: Style.font;
+    preferred-width: 900px;
+    preferred-height: 720px;
+    in property <int> step;
+    in property <[string]> categories;
+    in property <int> category: 0;
+    in-out property <string> search;
+    in property <[DefRow]> defs;
+    in property <string> defs-note;
+    in property <int> image-tab: 0;
+    in property <[ImageRow]> images;
+    in property <string> images-note;
+    in property <string> progress-text;
+    in-out property <string> name;
+    in property <string> hardware;
+    in property <string> image-label;
+    in property <[FieldRow]> fields;
+    in property <bool> can-next;
+
+    callback category-changed(int);
+    callback search-changed(string);
+    callback select-def(int);
+    callback image-tab-changed(int);
+    callback select-image(int);
+    callback download-image(string);
+    callback name-edited(string);
+    callback field-edited(int, string);
+    callback previous();
+    callback next();
+    callback finish();
+    callback cancel();
+
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+
+        HorizontalLayout {
+            spacing: 18px;
+            Text { text: "1. Select Hardware"; font-weight: root.step == 0 ? 700 : 400; color: root.step == 0 ? Palette.foreground : Palette.foreground.with-alpha(0.55); font-size: 16px; }
+            Text { text: "›"; color: Palette.foreground.with-alpha(0.55); }
+            Text { text: "2. System Image"; font-weight: root.step == 1 ? 700 : 400; color: root.step == 1 ? Palette.foreground : Palette.foreground.with-alpha(0.55); font-size: 16px; }
+            Text { text: "›"; color: Palette.foreground.with-alpha(0.55); }
+            Text { text: "3. Verify Configuration"; font-weight: root.step == 2 ? 700 : 400; color: root.step == 2 ? Palette.foreground : Palette.foreground.with-alpha(0.55); font-size: 16px; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { height: 1px; background: Style.line; }
+
+        if root.step == 0: VerticalLayout {
+            spacing: Style.gap;
+            vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                for c[i] in root.categories: Button {
+                    text: c;
+                    primary: root.category == i;
+                    clicked => { root.category-changed(i); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                LineEdit { placeholder-text: "検索"; text <=> root.search; width: 200px; edited(t) => { root.search-changed(t); } }
+            }
+            if root.defs-note != "": Text { text: root.defs-note; color: Palette.foreground.with-alpha(0.7); wrap: word-wrap; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                Header { text: "Name"; horizontal-stretch: 1; }
+                Header { text: "OEM"; width: 200px; }
+            }
+            ListView {
+                vertical-stretch: 1;
+                for d[i] in root.defs: Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    background: d.selected ? Palette.accent-background.with-alpha(0.25) : (ta.has-hover ? Style.card : transparent);
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Text { text: d.name; horizontal-stretch: 1; vertical-alignment: center; font-weight: d.selected ? 700 : 400; overflow: elide; }
+                        Text { text: d.oem; width: 200px; vertical-alignment: center; }
+                    }
+                    ta := TouchArea { clicked => { root.select-def(i); } }
+                }
+            }
+        }
+
+        if root.step == 1: VerticalLayout {
+            spacing: Style.gap;
+            vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Recommended"; primary: root.image-tab == 0; clicked => { root.image-tab-changed(0); } }
+                Button { text: "x86 Images"; primary: root.image-tab == 1; clicked => { root.image-tab-changed(1); } }
+                Button { text: "Other Images"; primary: root.image-tab == 2; clicked => { root.image-tab-changed(2); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.images-note != "": Text { text: root.images-note; color: Palette.foreground.with-alpha(0.7); wrap: word-wrap; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                Header { text: "Release"; horizontal-stretch: 1; }
+                Header { text: "API"; width: 60px; }
+                Header { text: "ABI"; width: 100px; }
+                Header { text: "Target"; width: 180px; }
+                Header { text: ""; width: 120px; }
+            }
+            ListView {
+                vertical-stretch: 1;
+                for im[i] in root.images: Rectangle {
+                    height: 44px;
+                    border-radius: 6px;
+                    background: im.selected ? Palette.accent-background.with-alpha(0.25) : (ta2.has-hover && im.installed ? Style.card : transparent);
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Text { text: im.release; horizontal-stretch: 1; vertical-alignment: center; font-weight: im.selected ? 700 : 400; overflow: elide; }
+                        Text { text: im.api; width: 60px; vertical-alignment: center; }
+                        Text { text: im.abi; width: 100px; vertical-alignment: center; }
+                        Text { text: im.target; width: 180px; vertical-alignment: center; overflow: elide; }
+                        Rectangle { width: 120px; }
+                    }
+                    ta2 := TouchArea { enabled: im.installed; clicked => { root.select-image(i); } }
+                    if !im.installed: Button {
+                        x: parent.width - self.width - 12px;
+                        y: (parent.height - self.height) / 2;
+                        text: "⬇ Download";
+                        clicked => { root.download-image(im.package); }
+                    }
+                }
+            }
+            Text { text: root.progress-text; font-family: "Consolas"; font-size: 12px; overflow: elide; }
+        }
+
+        if root.step == 2: VerticalLayout {
+            spacing: Style.gap;
+            vertical-stretch: 1;
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "AVD Name"; width: 200px; vertical-alignment: center; }
+                LineEdit { text <=> root.name; horizontal-stretch: 1; edited(t) => { root.name-edited(t); } }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Hardware"; width: 200px; color: Palette.foreground.with-alpha(0.7); }
+                Text { text: root.hardware; horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "System Image"; width: 200px; color: Palette.foreground.with-alpha(0.7); }
+                Text { text: root.image-label; horizontal-stretch: 1; wrap: word-wrap; }
+            }
+            Text { text: "AVD 名に使える文字: 英数字 . _ -"; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+            Rectangle { height: 1px; background: Style.line; }
+            Text { text: "Advanced Settings"; font-weight: 700; }
+            ScrollView {
+                vertical-stretch: 1;
+                FieldEditor { fields: root.fields; edited(i, v) => { root.field-edited(i, v); } }
+            }
+        }
+
+        Rectangle { height: 1px; background: Style.line; }
+        HorizontalLayout {
+            spacing: 10px;
+            Button { text: "キャンセル"; clicked => { root.cancel(); } }
+            Rectangle { horizontal-stretch: 1; }
+            if root.step > 0: Button { text: "Previous"; clicked => { root.previous(); } }
+            if root.step < 2: Button { text: "Next"; primary: true; enabled: root.can-next; clicked => { root.next(); } }
+            if root.step == 2: Button { text: "Finish"; primary: true; enabled: root.can-next; clicked => { root.finish(); } }
+        }
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "devman-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight standalone Android Device Manager (unofficial) — Slint UI"
+
+[[bin]]
+name = "devman-slint"
+path = "src/main.rs"
+
+[dependencies]
+devman-core = { path = "../devman-core" }
+# Software renderer only: works without a GPU / OpenGL (VMs, Windows Sandbox).
+slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+
+[build-dependencies]
+slint-build = "1"
+
+[dev-dependencies]
+i-slint-backend-testing = "1"
+png = "0.17"
