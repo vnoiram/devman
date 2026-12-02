@@ -1,0 +1,433 @@
+//! High-level operations built on the SDK command-line tools.
+//!
+//! The GUI depends only on the traits here so the implementation can be
+//! swapped (e.g. a gRPC based one) without touching the UI.
+
+use crate::adb::{parse_adb_devices, parse_avd_name, AdbDevice};
+use crate::avd::{Avd, AvdHome};
+use crate::runner::{CommandRunner, Output};
+use crate::sdk::{Diagnostics, Tool};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn err(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub cold_boot: bool,
+    pub wipe_data: bool,
+    /// Boot from a named snapshot.
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDevice {
+    pub avd: Avd,
+    /// `emulator-XXXX` serial when running.
+    pub running_serial: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceDefinition {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemImage {
+    /// e.g. `system-images;android-34;google_apis;x86_64`
+    pub package: String,
+    pub api: String,
+    pub tag: String,
+    pub abi: String,
+    pub description: String,
+    pub installed: bool,
+}
+
+pub trait AvdRepository {
+    fn list_avds(&self) -> io::Result<Vec<Avd>>;
+    fn delete_avd(&self, name: &str) -> io::Result<()>;
+    fn duplicate_avd(&self, src: &str, dst: &str) -> io::Result<Avd>;
+    fn update_avd_config(&self, name: &str, updates: &BTreeMap<String, String>) -> io::Result<()>;
+    fn list_snapshots(&self, name: &str) -> io::Result<Vec<String>>;
+    fn delete_snapshot(&self, name: &str, snapshot: &str) -> io::Result<()>;
+    fn create_avd(&self, name: &str, image_package: &str, device_id: &str) -> io::Result<String>;
+    fn list_device_definitions(&self) -> io::Result<Vec<DeviceDefinition>>;
+}
+
+pub trait DeviceBridge {
+    fn list_devices(&self) -> io::Result<Vec<AdbDevice>>;
+    fn list_virtual(&self) -> io::Result<Vec<VirtualDevice>>;
+    fn launch(&self, avd_name: &str, opts: &LaunchOptions) -> io::Result<()>;
+    fn stop(&self, serial: &str) -> io::Result<()>;
+    fn pair(&self, host_port: &str, code: &str) -> io::Result<String>;
+    fn connect(&self, host_port: &str) -> io::Result<String>;
+    /// Path of the log file written for the last launch of `avd_name`.
+    fn log_path(&self, avd_name: &str) -> PathBuf;
+}
+
+pub trait ImageCatalog {
+    fn list_images(&self) -> io::Result<Vec<SystemImage>>;
+    fn install_image(&self, package: &str, on_line: &mut dyn FnMut(&str)) -> io::Result<()>;
+}
+
+pub struct SdkBridge {
+    pub diag: Diagnostics,
+    pub avd_home: AvdHome,
+    pub log_dir: PathBuf,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl SdkBridge {
+    pub fn new(diag: Diagnostics, log_dir: PathBuf, runner: Arc<dyn CommandRunner>) -> Self {
+        let avd_home = AvdHome::new(diag.avd_home.clone().unwrap_or_default());
+        Self { diag, avd_home, log_dir, runner }
+    }
+
+    fn tool(&self, tool: Tool) -> io::Result<&Path> {
+        self.diag
+            .tool(tool)
+            .ok_or_else(|| err(format!("{} が見つかりません", tool.name())))
+    }
+
+    fn adb(&self, args: &[&str]) -> io::Result<Output> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        self.runner.run(self.tool(Tool::Adb)?, &args)
+    }
+
+    fn cmdline(&self, tool: Tool, args: &[&str]) -> io::Result<Output> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        self.runner.run(self.tool(tool)?, &args)
+    }
+
+    fn check(out: Output, what: &str) -> io::Result<Output> {
+        if out.success() {
+            Ok(out)
+        } else {
+            Err(err(format!("{what} 失敗: {}", out.stderr.trim().lines().last().unwrap_or(out.stdout.trim()))))
+        }
+    }
+}
+
+impl AvdRepository for SdkBridge {
+    fn list_avds(&self) -> io::Result<Vec<Avd>> {
+        self.avd_home.list()
+    }
+    fn delete_avd(&self, name: &str) -> io::Result<()> {
+        self.avd_home.delete(name)
+    }
+    fn duplicate_avd(&self, src: &str, dst: &str) -> io::Result<Avd> {
+        self.avd_home.duplicate(src, dst)
+    }
+    fn update_avd_config(&self, name: &str, updates: &BTreeMap<String, String>) -> io::Result<()> {
+        self.avd_home.update_config(name, updates)
+    }
+    fn list_snapshots(&self, name: &str) -> io::Result<Vec<String>> {
+        self.avd_home.snapshots(name)
+    }
+    fn delete_snapshot(&self, name: &str, snapshot: &str) -> io::Result<()> {
+        self.avd_home.delete_snapshot(name, snapshot)
+    }
+
+    fn create_avd(&self, name: &str, image_package: &str, device_id: &str) -> io::Result<String> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ')) {
+            return Err(err("AVD 名は英数字・_ - . 空白のみ使用できます"));
+        }
+        let mut args = vec!["create", "avd", "-n", name, "-k", image_package];
+        if !device_id.is_empty() {
+            args.extend(["-d", device_id]);
+        }
+        let out = Self::check(self.cmdline(Tool::AvdManager, &args)?, "AVD 作成")?;
+        Ok(out.stdout)
+    }
+
+    fn list_device_definitions(&self) -> io::Result<Vec<DeviceDefinition>> {
+        let out = Self::check(self.cmdline(Tool::AvdManager, &["list", "device"])?, "device 一覧取得")?;
+        Ok(parse_device_definitions(&out.stdout))
+    }
+}
+
+impl DeviceBridge for SdkBridge {
+    fn list_devices(&self) -> io::Result<Vec<AdbDevice>> {
+        let out = Self::check(self.adb(&["devices", "-l"])?, "adb devices")?;
+        Ok(parse_adb_devices(&out.stdout))
+    }
+
+    fn list_virtual(&self) -> io::Result<Vec<VirtualDevice>> {
+        let avds = self.avd_home.list()?;
+        // adb may be missing; still show the AVDs as stopped.
+        let running: Vec<(String, String)> = match self.list_devices() {
+            Ok(devs) => devs
+                .into_iter()
+                .filter(|d| d.is_emulator() && d.raw_state == "device")
+                .filter_map(|d| {
+                    let out = self.adb(&["-s", &d.serial, "emu", "avd", "name"]).ok()?;
+                    Some((d.serial, parse_avd_name(&out.stdout)?))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        Ok(avds
+            .into_iter()
+            .map(|avd| {
+                let running_serial = running.iter().find(|(_, n)| *n == avd.name).map(|(s, _)| s.clone());
+                VirtualDevice { avd, running_serial }
+            })
+            .collect())
+    }
+
+    fn launch(&self, avd_name: &str, opts: &LaunchOptions) -> io::Result<()> {
+        self.avd_home.load(avd_name)?; // validates the name
+        let emu = self.tool(Tool::Emulator)?;
+        let args = build_launch_args(avd_name, opts);
+        self.runner.spawn_detached(emu, &args, Some(&self.log_path(avd_name)))
+    }
+
+    fn stop(&self, serial: &str) -> io::Result<()> {
+        Self::check(self.adb(&["-s", serial, "emu", "kill"])?, "emulator 停止").map(|_| ())
+    }
+
+    fn pair(&self, host_port: &str, code: &str) -> io::Result<String> {
+        let out = Self::check(self.adb(&["pair", host_port, code])?, "adb pair")?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    fn connect(&self, host_port: &str) -> io::Result<String> {
+        let out = Self::check(self.adb(&["connect", host_port])?, "adb connect")?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    fn log_path(&self, avd_name: &str) -> PathBuf {
+        let safe: String = avd_name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
+        self.log_dir.join(format!("{safe}.log"))
+    }
+}
+
+impl ImageCatalog for SdkBridge {
+    fn list_images(&self) -> io::Result<Vec<SystemImage>> {
+        let out = Self::check(self.cmdline(Tool::SdkManager, &["--list"])?, "sdkmanager --list")?;
+        Ok(parse_sdkmanager_images(&out.stdout))
+    }
+
+    fn install_image(&self, package: &str, on_line: &mut dyn FnMut(&str)) -> io::Result<()> {
+        if !package.starts_with("system-images;") {
+            return Err(err("system image 以外はインストールできません"));
+        }
+        let tool = self.tool(Tool::SdkManager)?;
+        let code = self.runner.run_streaming(tool, &[package.to_string()], on_line)?;
+        if code == 0 { Ok(()) } else { Err(err(format!("sdkmanager が終了コード {code} で失敗しました"))) }
+    }
+}
+
+pub fn build_launch_args(avd_name: &str, opts: &LaunchOptions) -> Vec<String> {
+    let mut args = vec!["-avd".to_string(), avd_name.to_string()];
+    if opts.cold_boot {
+        args.push("-no-snapshot-load".into());
+    }
+    if opts.wipe_data {
+        args.push("-wipe-data".into());
+    }
+    if let Some(s) = &opts.snapshot {
+        args.push("-snapshot".into());
+        args.push(s.clone());
+    }
+    args
+}
+
+/// Parse `avdmanager list device` (blocks separated by `----`).
+pub fn parse_device_definitions(out: &str) -> Vec<DeviceDefinition> {
+    let mut v = Vec::new();
+    let (mut id, mut name): (Option<String>, Option<String>) = (None, None);
+    let flush = |id: &mut Option<String>, name: &mut Option<String>, v: &mut Vec<DeviceDefinition>| {
+        if let Some(i) = id.take() {
+            let n = name.take().unwrap_or_else(|| i.clone());
+            v.push(DeviceDefinition { id: i, name: n });
+        }
+        *name = None;
+    };
+    for line in out.lines() {
+        let t = line.trim();
+        if t.starts_with("----") {
+            flush(&mut id, &mut name, &mut v);
+        } else if let Some(rest) = t.strip_prefix("id:") {
+            flush(&mut id, &mut name, &mut v);
+            // `3 or "pixel_7"` — use the quoted string id.
+            id = rest.split('"').nth(1).map(|s| s.to_string()).or_else(|| Some(rest.trim().to_string()));
+        } else if let Some(rest) = t.strip_prefix("Name:") {
+            name = Some(rest.trim().to_string());
+        }
+    }
+    flush(&mut id, &mut name, &mut v);
+    v
+}
+
+/// Parse `sdkmanager --list`, keeping only `system-images;...` packages.
+pub fn parse_sdkmanager_images(out: &str) -> Vec<SystemImage> {
+    let mut installed_section = false;
+    let mut v: Vec<SystemImage> = Vec::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if t.starts_with("Installed packages") {
+            installed_section = true;
+            continue;
+        }
+        if t.starts_with("Available Packages") {
+            installed_section = false;
+            continue;
+        }
+        if t.starts_with("Available Updates") {
+            break;
+        }
+        let cells: Vec<&str> = t.split('|').map(|c| c.trim()).collect();
+        if cells.len() < 3 || !cells[0].starts_with("system-images;") {
+            continue;
+        }
+        let parts: Vec<&str> = cells[0].split(';').collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        if v.iter().any(|i| i.package == cells[0]) {
+            continue;
+        }
+        v.push(SystemImage {
+            package: cells[0].to_string(),
+            api: parts[1].trim_start_matches("android-").to_string(),
+            tag: parts[2].to_string(),
+            abi: parts[3].to_string(),
+            description: cells[2].to_string(),
+            installed: installed_section,
+        });
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk::Env;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Mock {
+        calls: Mutex<Vec<String>>,
+        responses: Mutex<Vec<(String, Output)>>,
+    }
+
+    impl Mock {
+        fn on(&self, needle: &str, stdout: &str, status: i32) {
+            self.responses.lock().unwrap().push((
+                needle.to_string(),
+                Output { status, stdout: stdout.into(), stderr: String::new() },
+            ));
+        }
+    }
+
+    impl CommandRunner for Mock {
+        fn run(&self, program: &Path, args: &[String]) -> io::Result<Output> {
+            let line = format!("{} {}", program.file_name().unwrap().to_string_lossy(), args.join(" "));
+            self.calls.lock().unwrap().push(line.clone());
+            let rs = self.responses.lock().unwrap();
+            Ok(rs.iter().find(|(n, _)| line.contains(n.as_str())).map(|(_, o)| o.clone()).unwrap_or_default())
+        }
+        fn run_streaming(&self, program: &Path, args: &[String], on_line: &mut dyn FnMut(&str)) -> io::Result<i32> {
+            self.calls.lock().unwrap().push(format!("stream {} {}", program.display(), args.join(" ")));
+            on_line("[=====] 100%");
+            Ok(0)
+        }
+        fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()> {
+            self.calls.lock().unwrap().push(format!("spawn {} {} log={}", program.file_name().unwrap().to_string_lossy(), args.join(" "), log.is_some()));
+            Ok(())
+        }
+    }
+
+    fn fake_sdk(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("devman-br-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sdk = base.join("sdk");
+        for f in ["platform-tools/adb", "emulator/emulator", "cmdline-tools/latest/bin/avdmanager", "cmdline-tools/latest/bin/sdkmanager"] {
+            std::fs::create_dir_all(sdk.join(f).parent().unwrap()).unwrap();
+            std::fs::write(sdk.join(f), "").unwrap();
+        }
+        let avd = base.join("avd");
+        std::fs::create_dir_all(avd.join("Pixel_7.avd")).unwrap();
+        std::fs::write(avd.join("Pixel_7.avd/config.ini"), "abi.type=x86_64\n").unwrap();
+        std::fs::write(avd.join("Pixel_7.ini"), format!("path={}\ntarget=android-34\n", avd.join("Pixel_7.avd").display())).unwrap();
+        (base, sdk)
+    }
+
+    fn bridge(tag: &str, mock: Arc<Mock>) -> (SdkBridge, PathBuf) {
+        let (base, sdk) = fake_sdk(tag);
+        let env = Env::for_test(&[("ANDROID_AVD_HOME", base.join("avd").to_str().unwrap())], Some("/h"), None);
+        let diag = Diagnostics::detect_for(Some(&sdk), &env, false);
+        (SdkBridge::new(diag, base.join("logs"), mock), base)
+    }
+
+    #[test]
+    fn virtual_list_marks_running() {
+        let m = Arc::new(Mock::default());
+        m.on("devices -l", "List of devices attached\nemulator-5554 device product:x\n", 0);
+        m.on("emu avd name", "Pixel_7\nOK\n", 0);
+        let (b, base) = bridge("run", m);
+        let v = b.list_virtual().unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].running_serial.as_deref(), Some("emulator-5554"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn launch_stop_pair() {
+        let m = Arc::new(Mock::default());
+        m.on("pair", "Successfully paired", 0);
+        let (b, base) = bridge("launch", m.clone());
+        b.launch("Pixel_7", &LaunchOptions { cold_boot: true, wipe_data: true, snapshot: None }).unwrap();
+        b.stop("emulator-5554").unwrap();
+        assert_eq!(b.pair("1.2.3.4:5", "123456").unwrap(), "Successfully paired");
+        let calls = m.calls.lock().unwrap().clone();
+        assert!(calls[0].contains("-avd Pixel_7 -no-snapshot-load -wipe-data log=true"));
+        assert!(calls[1].contains("-s emulator-5554 emu kill"));
+        assert!(b.launch("../evil", &LaunchOptions::default()).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failure_surfaces_error_and_missing_tool() {
+        let m = Arc::new(Mock::default());
+        m.on("emu kill", "", 1);
+        let (b, base) = bridge("fail", m);
+        assert!(b.stop("emulator-5554").is_err());
+        assert!(b.install_image("platform-tools", &mut |_| {}).is_err());
+        let diag = Diagnostics::detect_for(Some(Path::new("/none")), &Env::default(), false);
+        let b2 = SdkBridge::new(diag, PathBuf::new(), Arc::new(Mock::default()));
+        assert!(b2.list_devices().is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn parses_images_and_devices() {
+        let sdkm = "Installed packages:\n  Path | Version | Description | Location\n  ------- | ------- | ------- | -------\n  platform-tools | 35 | Platform-Tools | platform-tools\n  system-images;android-34;google_apis;x86_64 | 14 | Google APIs Intel x86_64 Atom System Image | system-images/android-34/google_apis/x86_64\n\nAvailable Packages:\n  Path | Version | Description\n  ------- | ------- | -------\n  system-images;android-35;google_apis_playstore;arm64-v8a | 9 | Google Play ARM 64 v8a System Image\n  system-images;android-34;google_apis;x86_64 | 14 | Google APIs Intel x86_64 Atom System Image\n";
+        let imgs = parse_sdkmanager_images(sdkm);
+        assert_eq!(imgs.len(), 2);
+        assert!(imgs[0].installed && imgs[0].api == "34" && imgs[0].abi == "x86_64");
+        assert!(!imgs[1].installed && imgs[1].tag == "google_apis_playstore");
+
+        let devs = "Available Android devices:\nid: 0 or \"tv_1080p\"\n    Name: Android TV (1080p)\n    OEM : Google\n---------\nid: 1 or \"pixel_7\"\n    Name: Pixel 7\n    OEM : Google\n";
+        let d = parse_device_definitions(devs);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[1], DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into() });
+    }
+
+    #[test]
+    fn create_avd_validates_and_calls() {
+        let m = Arc::new(Mock::default());
+        let (b, base) = bridge("create", m.clone());
+        assert!(b.create_avd("bad/name", "system-images;android-34;google_apis;x86_64", "pixel_7").is_err());
+        b.create_avd("New_1", "system-images;android-34;google_apis;x86_64", "pixel_7").unwrap();
+        assert!(m.calls.lock().unwrap()[0].contains("create avd -n New_1 -k system-images;android-34;google_apis;x86_64 -d pixel_7"));
+        b.install_image("system-images;android-34;google_apis;x86_64", &mut |_| {}).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
