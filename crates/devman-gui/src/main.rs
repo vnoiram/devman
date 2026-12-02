@@ -132,7 +132,8 @@ fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
                     (TextStyle::Monospace, 14.0),
                     (TextStyle::Heading, 21.0),
                 ] {
-                    s.text_styles.insert(style, FontId::new(size, s.text_styles[&style].family.clone()));
+                    let family = s.text_styles[&style].family.clone();
+                    s.text_styles.insert(style, FontId::new(size, family));
                 }
             });
             Ok(Box::new(app::App::new(bridge, runner, env)))
