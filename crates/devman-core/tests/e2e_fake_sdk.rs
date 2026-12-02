@@ -29,7 +29,7 @@ esac"#);
 "list device") printf 'id: 0 or "pixel_7"\n    Name: Pixel 7\n';;
 create*) mkdir -p "$ANDROID_AVD_HOME/N.avd"; echo "abi.type=x86_64" > "$ANDROID_AVD_HOME/N.avd/config.ini"; echo "path=$ANDROID_AVD_HOME/N.avd" > "$ANDROID_AVD_HOME/N.ini";;
 esac"#);
-    script(&sdk.join("cmdline-tools/latest/bin/sdkmanager"), r#"if [ "$1" = "--list" ]; then printf 'Available Packages:\n  system-images;android-34;google_apis;x86_64 | 14 | Google APIs\n'; else printf 'Downloading\r50%%\r100%%\n'; fi"#);
+    script(&sdk.join("cmdline-tools/latest/bin/sdkmanager"), r#"if [ "$1" = "--list" ] || [ "$2" = "--list" ]; then printf 'Available Packages:\n  system-images;android-34;google_apis;x86_64 | 14 | Google APIs\n'; else printf 'Downloading\r50%%\r100%%\n'; fi"#);
     fs::create_dir_all(&avd).unwrap();
     std::env::set_var("ANDROID_AVD_HOME", &avd);
 

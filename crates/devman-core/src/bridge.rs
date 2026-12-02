@@ -289,10 +289,33 @@ impl DeviceBridge for SdkBridge {
     }
 }
 
+impl SdkBridge {
+    /// `sdkmanager --list` with its output (repository fetch progress) streamed
+    /// line by line, so a slow or stuck download is visible to the user.
+    pub fn list_images_streaming(&self, on_line: &mut dyn FnMut(&str)) -> io::Result<Vec<SystemImage>> {
+        let tool = self.tool(Tool::SdkManager)?;
+        let mut args = Vec::new();
+        if let Some(sdk) = &self.diag.sdk {
+            args.push(format!("--sdk_root={}", sdk.path.display()));
+        }
+        args.push("--list".to_string());
+        let mut all = String::new();
+        let code = self.runner.run_streaming(tool, &args, &mut |l| {
+            all.push_str(l);
+            all.push('\n');
+            on_line(l);
+        })?;
+        if code != 0 {
+            let last = all.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+            return Err(err(format!("sdkmanager --list 失敗 (終了コード {code}): {}", last.trim())));
+        }
+        Ok(parse_sdkmanager_images(&all))
+    }
+}
+
 impl ImageCatalog for SdkBridge {
     fn list_images(&self) -> io::Result<Vec<SystemImage>> {
-        let out = Self::check(self.cmdline(Tool::SdkManager, &["--list"])?, "sdkmanager --list")?;
-        Ok(parse_sdkmanager_images(&out.stdout))
+        self.list_images_streaming(&mut |_| {})
     }
 
     fn install_image(&self, package: &str, on_line: &mut dyn FnMut(&str)) -> io::Result<()> {

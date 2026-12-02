@@ -511,6 +511,13 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             eprintln!("error: {e}");
             st.borrow_mut().refreshing = false;
             set_status(ui, format!("エラー: {e}"));
+            {
+                let mut s = st.borrow_mut();
+                if s.wizard.is_some() {
+                    s.progress = format!("エラー: {e}");
+                    wizard_refresh(&mut s);
+                }
+            }
             if let Some(sc) = &mut st.borrow_mut().setup {
                 if sc.win.get_loading() {
                     sc.win.set_loading(false);

@@ -110,12 +110,12 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     Ok(d) => send(Event::Defs(d)),
                     Err(e) => send(Event::Error(e.to_string())),
                 }
-                match bridge.list_images() {
+                match bridge.list_images_streaming(&mut |l| send(Event::Progress(l.to_string()))) {
                     Ok(i) => send(Event::Images(i)),
                     Err(e) => send(Event::Error(e.to_string())),
                 }
             }
-            Cmd::ListImages => match bridge.list_images() {
+            Cmd::ListImages => match bridge.list_images_streaming(&mut |l| send(Event::Progress(l.to_string()))) {
                 Ok(i) => send(Event::Images(i)),
                 Err(e) => send(Event::Error(e.to_string())),
             },
