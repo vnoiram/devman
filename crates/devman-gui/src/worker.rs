@@ -20,7 +20,9 @@ pub enum Cmd {
     UpdateConfig(String, BTreeMap<String, String>),
     Snapshots(String),
     DeleteSnapshot(String, String),
-    CreateAvd { name: String, image: String, device: String },
+    CreateAvd { name: String, image: String, device: String, extra: BTreeMap<String, String> },
+    Disconnect(String),
+    DeviceProps(String),
     LoadWizardData,
     ListImages,
     InstallImage(String),
@@ -37,6 +39,7 @@ pub enum Event {
     Defs(Vec<DeviceDefinition>),
     Images(Vec<SystemImage>),
     Progress(String),
+    Props(String, devman_core::DeviceProps),
     SetupInfo { manifest: Manifest, jdk: Option<JdkPackage> },
     SetupProgress { label: String, done: u64, total: Option<u64> },
     SetupLog(String),
@@ -83,10 +86,26 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>, ctx: eframe::e
                     send(Event::Snapshots(n, v));
                 }
             }
-            Cmd::CreateAvd { name, image, device } => match bridge.create_avd(&name, &image, &device) {
-                Ok(_) => send(Event::Status(format!("{name} を作成しました"))),
+            Cmd::CreateAvd { name, image, device, extra } => match bridge.create_avd(&name, &image, &device) {
+                Ok(_) => {
+                    // avdmanager normalizes the name; settings are applied on top.
+                    let r = if extra.is_empty() { Ok(()) } else { bridge.update_avd_config(&name, &extra) };
+                    match r {
+                        Ok(()) => send(Event::Status(format!("{name} を作成しました"))),
+                        Err(e) => send(Event::Error(format!("{name} は作成しましたが設定の反映に失敗: {e}"))),
+                    }
+                }
                 Err(e) => send(Event::Error(e.to_string())),
             },
+            Cmd::Disconnect(s) => match bridge.disconnect(&s) {
+                Ok(m) => send(Event::Status(m)),
+                Err(e) => send(Event::Error(e.to_string())),
+            },
+            Cmd::DeviceProps(s) => {
+                if let Ok(p) = bridge.device_props(&s) {
+                    send(Event::Props(s, p));
+                }
+            }
             Cmd::LoadWizardData => {
                 match bridge.list_device_definitions() {
                     Ok(d) => send(Event::Defs(d)),

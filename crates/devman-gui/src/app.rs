@@ -19,20 +19,8 @@ enum Tab {
     Pair,
 }
 
-struct EditState {
-    name: String,
-    ram: String,
-    storage: String,
-    gpu: String,
-}
-
-#[derive(Default)]
-struct WizardState {
-    open: bool,
-    name: String,
-    device: usize,
-    image: usize,
-}
+mod virtual_ui;
+use virtual_ui::{EditState, WizardState};
 
 fn java_missing_for(env: &Env) -> bool {
     let jh = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from);
@@ -68,6 +56,11 @@ pub struct App {
     last_refresh: Instant,
     refreshing: bool,
     edit: Option<EditState>,
+    details: Option<String>,
+    search: String,
+    filter: Option<devman_core::FormFactor>,
+    props: std::collections::HashMap<String, devman_core::DeviceProps>,
+    props_requested: std::collections::HashSet<String>,
     dup: Option<(String, String)>,
     confirm_delete: Option<String>,
     snapshots: Option<(String, Vec<String>)>,
@@ -101,6 +94,11 @@ impl App {
             last_refresh: Instant::now() - REFRESH_EVERY,
             refreshing: false,
             edit: None,
+            details: None,
+            search: String::new(),
+            filter: None,
+            props: Default::default(),
+            props_requested: Default::default(),
             dup: None,
             confirm_delete: None,
             snapshots: None,
@@ -141,6 +139,9 @@ impl App {
                     self.refreshing = false;
                 }
                 Event::Snapshots(n, v) => self.snapshots = Some((n, v)),
+                Event::Props(serial, p) => {
+                    self.props.insert(serial, p);
+                }
                 Event::Defs(d) => self.defs = d,
                 Event::Images(i) => self.images = i,
                 Event::SetupInfo { manifest, jdk } => {
@@ -175,6 +176,16 @@ impl App {
                     }
                 }
             }
+        }
+        let wanted: Vec<String> = self
+            .physical
+            .iter()
+            .filter(|d| !d.is_emulator() && d.state == DeviceState::Device && !self.props_requested.contains(&d.serial))
+            .map(|d| d.serial.clone())
+            .collect();
+        for serial in wanted {
+            self.props_requested.insert(serial.clone());
+            self.send(ctx, Cmd::DeviceProps(serial));
         }
         if !self.refreshing && self.last_refresh.elapsed() >= REFRESH_EVERY {
             self.refreshing = true;
@@ -219,115 +230,6 @@ impl App {
             if need_setup && ui.button("SDK / JDK をダウンロードしてセットアップ…").clicked() {
                 self.setup = SetupState { open: true, loading: true, ..Default::default() };
                 self.send(ctx, Cmd::FetchSetupInfo { need_jdk: java_missing });
-            }
-        });
-    }
-
-    fn virtual_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            if ui.button("＋ 新規 AVD").clicked() {
-                self.wizard.open = true;
-                self.send(ctx, Cmd::LoadWizardData);
-            }
-            if ui.button("↻ 更新").clicked() {
-                self.last_refresh = Instant::now() - REFRESH_EVERY;
-            }
-        });
-        ui.separator();
-        if self.virtuals.is_empty() {
-            ui.label("AVD がありません。");
-        }
-        let virtuals = self.virtuals.clone();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for v in &virtuals {
-                let a = &v.avd;
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        let (dot, color) = if v.running_serial.is_some() {
-                            ("●", egui::Color32::LIGHT_GREEN)
-                        } else {
-                            ("○", egui::Color32::GRAY)
-                        };
-                        ui.colored_label(color, dot);
-                        ui.strong(&a.display_name);
-                        ui.label(format!(
-                            "API {} · {} · {} · {}",
-                            a.api.as_deref().unwrap_or("?"),
-                            a.abi.as_deref().unwrap_or("?"),
-                            a.resolution.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "?".into()),
-                            v.running_serial.as_deref().unwrap_or("停止中"),
-                        ));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        match &v.running_serial {
-                            Some(s) => {
-                                if ui.button("■ 停止").clicked() {
-                                    self.send(ctx, Cmd::Stop(s.clone()));
-                                }
-                            }
-                            None => {
-                                if ui.button("▶ 起動").clicked() {
-                                    self.send(ctx, Cmd::Launch(a.name.clone(), LaunchOptions::default()));
-                                }
-                                if ui.button("Cold boot").clicked() {
-                                    self.send(ctx, Cmd::Launch(a.name.clone(), LaunchOptions { cold_boot: true, ..Default::default() }));
-                                }
-                                if ui.button("Wipe data").clicked() {
-                                    self.send(ctx, Cmd::Launch(a.name.clone(), LaunchOptions { wipe_data: true, ..Default::default() }));
-                                }
-                            }
-                        }
-                        if ui.button("編集").clicked() {
-                            let g = |k: &str| a.config.get(k).cloned().unwrap_or_default();
-                            self.edit = Some(EditState {
-                                name: a.name.clone(),
-                                ram: g("hw.ramSize"),
-                                storage: g("disk.dataPartition.size"),
-                                gpu: g("hw.gpu.mode"),
-                            });
-                        }
-                        if ui.button("複製").clicked() {
-                            self.dup = Some((a.name.clone(), format!("{}_copy", a.name)));
-                        }
-                        if ui.button("スナップショット").clicked() {
-                            self.send(ctx, Cmd::Snapshots(a.name.clone()));
-                        }
-                        if ui.button("ログ").clicked() {
-                            self.log_view = Some(a.name.clone());
-                        }
-                        if ui.button("削除").clicked() {
-                            self.confirm_delete = Some(a.name.clone());
-                        }
-                    });
-                });
-            }
-        });
-    }
-
-    fn physical_tab(&mut self, ui: &mut egui::Ui) {
-        if let Some(e) = &self.adb_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("adb: {e}"));
-        }
-        let devs: Vec<&AdbDevice> = self.physical.iter().filter(|d| !d.is_emulator()).collect();
-        if devs.is_empty() {
-            ui.label("接続中の物理デバイスはありません。");
-        }
-        egui::Grid::new("phys").striped(true).num_columns(3).show(ui, |ui| {
-            ui.strong("Serial");
-            ui.strong("Model");
-            ui.strong("State");
-            ui.end_row();
-            for d in devs {
-                ui.label(&d.serial);
-                ui.label(d.model.as_deref().unwrap_or("-"));
-                let (txt, c) = match d.state {
-                    DeviceState::Device => ("device", egui::Color32::LIGHT_GREEN),
-                    DeviceState::Unauthorized => ("unauthorized（端末側で許可）", egui::Color32::YELLOW),
-                    DeviceState::Offline => ("offline", egui::Color32::LIGHT_RED),
-                    DeviceState::Other => (d.raw_state.as_str(), egui::Color32::GRAY),
-                };
-                ui.colored_label(c, txt);
-                ui.end_row();
             }
         });
     }
@@ -451,49 +353,7 @@ impl App {
 
     fn windows_ui(&mut self, ctx: &egui::Context) {
         self.setup_window(ctx);
-        // Edit config
-        let mut close_edit = false;
-        let mut save: Option<Cmd> = None;
-        if let Some(e) = &mut self.edit {
-            egui::Window::new(format!("編集: {}", e.name)).collapsible(false).show(ctx, |ui| {
-                egui::Grid::new("edit").show(ui, |ui| {
-                    ui.label("RAM (MB)");
-                    ui.text_edit_singleline(&mut e.ram);
-                    ui.end_row();
-                    ui.label("ストレージ (例 6G)");
-                    ui.text_edit_singleline(&mut e.storage);
-                    ui.end_row();
-                    ui.label("GPU モード");
-                    egui::ComboBox::from_id_salt("gpu").selected_text(&e.gpu).show_ui(ui, |ui| {
-                        for m in ["auto", "host", "swiftshader_indirect", "angle_indirect", "off"] {
-                            ui.selectable_value(&mut e.gpu, m.to_string(), m);
-                        }
-                    });
-                    ui.end_row();
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() {
-                        let mut u = BTreeMap::new();
-                        for (k, v) in [("hw.ramSize", &e.ram), ("disk.dataPartition.size", &e.storage), ("hw.gpu.mode", &e.gpu)] {
-                            if !v.trim().is_empty() {
-                                u.insert(k.to_string(), v.trim().to_string());
-                            }
-                        }
-                        save = Some(Cmd::UpdateConfig(e.name.clone(), u));
-                        close_edit = true;
-                    }
-                    if ui.button("キャンセル").clicked() {
-                        close_edit = true;
-                    }
-                });
-            });
-        }
-        if let Some(c) = save {
-            self.send(ctx, c);
-        }
-        if close_edit {
-            self.edit = None;
-        }
+        self.device_windows(ctx);
 
         // Duplicate
         let mut dup_done = false;
@@ -580,52 +440,6 @@ impl App {
                 self.log_view = None;
             }
         }
-
-        // Create wizard
-        if self.wizard.open {
-            let mut close = false;
-            let mut create = None;
-            let installed: Vec<&SystemImage> = self.images.iter().filter(|i| i.installed).collect();
-            egui::Window::new("新規 AVD").collapsible(false).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("名前");
-                    ui.text_edit_singleline(&mut self.wizard.name);
-                });
-                let dsel = self.defs.get(self.wizard.device).map(|d| d.name.clone()).unwrap_or_else(|| "（選択）".into());
-                egui::ComboBox::from_label("デバイス").selected_text(dsel).show_ui(ui, |ui| {
-                    for (i, d) in self.defs.iter().enumerate() {
-                        ui.selectable_value(&mut self.wizard.device, i, &d.name);
-                    }
-                });
-                let isel = installed.get(self.wizard.image).map(|i| format!("API {} {} {}", i.api, i.tag, i.abi)).unwrap_or_else(|| "（導入済みイメージなし）".into());
-                egui::ComboBox::from_label("システムイメージ").selected_text(isel).show_ui(ui, |ui| {
-                    for (i, im) in installed.iter().enumerate() {
-                        ui.selectable_value(&mut self.wizard.image, i, format!("API {} {} {}", im.api, im.tag, im.abi));
-                    }
-                });
-                ui.label("未導入のイメージは「System Images」タブからインストールしてください。");
-                ui.horizontal(|ui| {
-                    let ready = !self.wizard.name.trim().is_empty() && installed.get(self.wizard.image).is_some();
-                    if ui.add_enabled(ready, egui::Button::new("作成")).clicked() {
-                        create = Some(Cmd::CreateAvd {
-                            name: self.wizard.name.trim().to_string(),
-                            image: installed[self.wizard.image].package.clone(),
-                            device: self.defs.get(self.wizard.device).map(|d| d.id.clone()).unwrap_or_default(),
-                        });
-                        close = true;
-                    }
-                    if ui.button("キャンセル").clicked() {
-                        close = true;
-                    }
-                });
-            });
-            if let Some(c) = create {
-                self.send(ctx, c);
-            }
-            if close {
-                self.wizard.open = false;
-            }
-        }
     }
 }
 
@@ -652,7 +466,7 @@ impl App {
         });
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Virtual => self.virtual_tab(ui, ctx),
-            Tab::Physical => self.physical_tab(ui),
+            Tab::Physical => self.physical_tab(ui, ctx),
             Tab::Images => self.images_tab(ui, ctx),
             Tab::Pair => self.pair_tab(ui, ctx),
         });
@@ -681,11 +495,29 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         app.wizard.open = true;
-        app.edit = Some(EditState { name: "a".into(), ram: "1".into(), storage: "".into(), gpu: "auto".into() });
+        let cfg: BTreeMap<String, String> = [("hw.ramSize", "2048"), ("hw.lcd.width", "1080"), ("hw.lcd.height", "2400"), ("abi.type", "x86_64"), ("tag.id", "google_apis_playstore")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let avd = devman_core::Avd::from_parts("a", dir.clone(), &BTreeMap::new(), cfg);
+        app.virtuals = vec![
+            VirtualDevice { avd: avd.clone(), running_serial: None },
+            VirtualDevice { avd, running_serial: Some("emulator-5554".into()) },
+        ];
+        app.defs = vec![DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into(), oem: "Google".into(), tag: String::new() }];
+        app.images = vec![SystemImage { package: "system-images;android-34;google_apis;x86_64".into(), api: "34".into(), tag: "google_apis".into(), abi: "x86_64".into(), description: String::new(), installed: true }];
+        app.physical = vec![AdbDevice { serial: "R5".into(), state: DeviceState::Device, raw_state: "device".into(), model: Some("SM".into()), product: None, device: None, transport_id: None }];
+        app.props.insert("R5".into(), devman_core::DeviceProps { manufacturer: "samsung".into(), model: "SM-G973F".into(), release: "12".into(), sdk: "31".into() });
+        app.open_edit("a");
+        app.details = Some("a".into());
         app.dup = Some(("a".into(), "b".into()));
         app.confirm_delete = Some("a".into());
         app.snapshots = Some(("a".into(), vec!["s".into()]));
         app.log_view = Some("a".into());
+        for step in 0..3 {
+            app.wizard.set_step_for_test(step);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.frame(ctx));
+        }
         for tab in [Tab::Virtual, Tab::Physical, Tab::Images, Tab::Pair] {
             app.tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.frame(ctx));

@@ -35,6 +35,24 @@ pub struct VirtualDevice {
 pub struct DeviceDefinition {
     pub id: String,
     pub name: String,
+    pub oem: String,
+    pub tag: String,
+}
+
+impl DeviceDefinition {
+    pub fn form_factor(&self) -> crate::avd::FormFactor {
+        let tag = Some(self.tag.as_str()).filter(|t| !t.is_empty());
+        crate::avd::FormFactor::classify(tag, &format!("{} {}", self.id, self.name))
+    }
+}
+
+/// Properties read from a connected device via `adb shell getprop`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceProps {
+    pub manufacturer: String,
+    pub model: String,
+    pub release: String,
+    pub sdk: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +64,41 @@ pub struct SystemImage {
     pub abi: String,
     pub description: String,
     pub installed: bool,
+}
+
+impl SystemImage {
+    /// Human readable target, e.g. `Google Play`.
+    pub fn target_label(&self) -> String {
+        match self.tag.as_str() {
+            "default" => "Android Open Source Project".into(),
+            "google_apis" => "Google APIs".into(),
+            "google_apis_playstore" => "Google Play".into(),
+            "android-tv" => "Android TV".into(),
+            "google-tv" => "Google TV".into(),
+            "android-wear" => "Wear OS".into(),
+            "android-automotive" => "Automotive".into(),
+            "android-desktop" => "Desktop".into(),
+            t => t.to_string(),
+        }
+    }
+
+    /// Whether this image suits devices of the given form factor.
+    pub fn suits(&self, f: crate::avd::FormFactor) -> bool {
+        use crate::avd::FormFactor as F;
+        let t = self.tag.as_str();
+        match f {
+            F::Tv => t.contains("tv"),
+            F::Wear => t.contains("wear"),
+            F::Automotive => t.contains("automotive"),
+            F::Desktop => t.contains("desktop"),
+            F::Phone | F::Tablet => !(t.contains("tv") || t.contains("wear") || t.contains("automotive") || t.contains("desktop")),
+        }
+    }
+
+    /// Numeric API (codenames sort as newest).
+    pub fn api_number(&self) -> u32 {
+        self.api.parse().unwrap_or(u32::MAX)
+    }
 }
 
 pub trait AvdRepository {
@@ -66,6 +119,8 @@ pub trait DeviceBridge {
     fn stop(&self, serial: &str) -> io::Result<()>;
     fn pair(&self, host_port: &str, code: &str) -> io::Result<String>;
     fn connect(&self, host_port: &str) -> io::Result<String>;
+    fn disconnect(&self, serial: &str) -> io::Result<String>;
+    fn device_props(&self, serial: &str) -> io::Result<DeviceProps>;
     /// Path of the log file written for the last launch of `avd_name`.
     fn log_path(&self, avd_name: &str) -> PathBuf;
 }
@@ -139,8 +194,8 @@ impl AvdRepository for SdkBridge {
     }
 
     fn create_avd(&self, name: &str, image_package: &str, device_id: &str) -> io::Result<String> {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ')) {
-            return Err(err("AVD 名は英数字・_ - . 空白のみ使用できます"));
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return Err(err("AVD 名は英数字・_ - . のみ使用できます"));
         }
         let mut args = vec!["create", "avd", "-n", name, "-k", image_package];
         if !device_id.is_empty() {
@@ -209,6 +264,25 @@ impl DeviceBridge for SdkBridge {
         Ok(out.stdout.trim().to_string())
     }
 
+    fn disconnect(&self, serial: &str) -> io::Result<String> {
+        let out = Self::check(self.adb(&["disconnect", serial])?, "adb disconnect")?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    fn device_props(&self, serial: &str) -> io::Result<DeviceProps> {
+        let get = |key: &str| -> String {
+            self.adb(&["-s", serial, "shell", "getprop", key])
+                .map(|o| o.stdout.trim().to_string())
+                .unwrap_or_default()
+        };
+        Ok(DeviceProps {
+            manufacturer: get("ro.product.manufacturer"),
+            model: get("ro.product.model"),
+            release: get("ro.build.version.release"),
+            sdk: get("ro.build.version.sdk"),
+        })
+    }
+
     fn log_path(&self, avd_name: &str) -> PathBuf {
         let safe: String = avd_name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
         self.log_dir.join(format!("{safe}.log"))
@@ -248,28 +322,39 @@ pub fn build_launch_args(avd_name: &str, opts: &LaunchOptions) -> Vec<String> {
 
 /// Parse `avdmanager list device` (blocks separated by `----`).
 pub fn parse_device_definitions(out: &str) -> Vec<DeviceDefinition> {
-    let mut v = Vec::new();
-    let (mut id, mut name): (Option<String>, Option<String>) = (None, None);
-    let flush = |id: &mut Option<String>, name: &mut Option<String>, v: &mut Vec<DeviceDefinition>| {
-        if let Some(i) = id.take() {
-            let n = name.take().unwrap_or_else(|| i.clone());
-            v.push(DeviceDefinition { id: i, name: n });
+    #[derive(Default)]
+    struct Cur {
+        id: Option<String>,
+        name: Option<String>,
+        oem: String,
+        tag: String,
+    }
+    fn flush(cur: &mut Cur, v: &mut Vec<DeviceDefinition>) {
+        let c = std::mem::take(cur);
+        if let Some(id) = c.id {
+            let name = c.name.unwrap_or_else(|| id.clone());
+            v.push(DeviceDefinition { id, name, oem: c.oem, tag: c.tag });
         }
-        *name = None;
-    };
+    }
+    let mut v = Vec::new();
+    let mut cur = Cur::default();
     for line in out.lines() {
         let t = line.trim();
         if t.starts_with("----") {
-            flush(&mut id, &mut name, &mut v);
+            flush(&mut cur, &mut v);
         } else if let Some(rest) = t.strip_prefix("id:") {
-            flush(&mut id, &mut name, &mut v);
+            flush(&mut cur, &mut v);
             // `3 or "pixel_7"` — use the quoted string id.
-            id = rest.split('"').nth(1).map(|s| s.to_string()).or_else(|| Some(rest.trim().to_string()));
+            cur.id = rest.split('"').nth(1).map(|s| s.to_string()).or_else(|| Some(rest.trim().to_string()));
         } else if let Some(rest) = t.strip_prefix("Name:") {
-            name = Some(rest.trim().to_string());
+            cur.name = Some(rest.trim().to_string());
+        } else if let Some(rest) = t.strip_prefix("OEM :") {
+            cur.oem = rest.trim().to_string();
+        } else if let Some(rest) = t.strip_prefix("Tag :") {
+            cur.tag = rest.trim().to_string();
         }
     }
-    flush(&mut id, &mut name, &mut v);
+    flush(&mut cur, &mut v);
     v
 }
 
@@ -425,7 +510,8 @@ mod tests {
         let devs = "Available Android devices:\nid: 0 or \"tv_1080p\"\n    Name: Android TV (1080p)\n    OEM : Google\n---------\nid: 1 or \"pixel_7\"\n    Name: Pixel 7\n    OEM : Google\n";
         let d = parse_device_definitions(devs);
         assert_eq!(d.len(), 2);
-        assert_eq!(d[1], DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into() });
+        assert_eq!(d[1], DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into(), oem: "Google".into(), tag: String::new() });
+        assert_eq!(d[0].form_factor(), crate::avd::FormFactor::Tv);
     }
 
     #[test]

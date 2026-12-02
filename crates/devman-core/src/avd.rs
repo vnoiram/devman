@@ -6,6 +6,84 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FormFactor {
+    #[default]
+    Phone,
+    Tablet,
+    Wear,
+    Desktop,
+    Tv,
+    Automotive,
+}
+
+impl FormFactor {
+    pub const ALL: [FormFactor; 6] = [Self::Phone, Self::Tablet, Self::Wear, Self::Desktop, Self::Tv, Self::Automotive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Phone => "Phone",
+            Self::Tablet => "Tablet",
+            Self::Wear => "Wear OS",
+            Self::Desktop => "Desktop",
+            Self::Tv => "TV",
+            Self::Automotive => "Automotive",
+        }
+    }
+
+    /// Classify from a system-image tag id and/or device name/id.
+    pub fn classify(tag: Option<&str>, device: &str) -> Self {
+        let tag = tag.unwrap_or("").to_ascii_lowercase();
+        let d = device.to_ascii_lowercase();
+        if tag.contains("wear") || d.contains("wear") {
+            Self::Wear
+        } else if tag.contains("tv") || d.contains("tv_") || d.starts_with("tv") || d.contains("android tv") {
+            Self::Tv
+        } else if tag.contains("automotive") || d.contains("automotive") {
+            Self::Automotive
+        } else if tag.contains("desktop") || d.contains("desktop") {
+            Self::Desktop
+        } else if d.contains("tablet") || d.contains("fold") || d.contains("nexus_7") || d.contains("nexus_9")
+            || d.contains("nexus_10") || d.contains("nexus 7") || d.contains("nexus 9") || d.contains("nexus 10") || d.contains("pixel_c") || d.contains("pixel c")
+        {
+            Self::Tablet
+        } else {
+            Self::Phone
+        }
+    }
+}
+
+/// `34` → `Android 14`; unknown/codename values are returned as-is.
+pub fn android_version(api: &str) -> Option<&'static str> {
+    Some(match api {
+        "21" => "5.0 Lollipop",
+        "22" => "5.1 Lollipop",
+        "23" => "6.0 Marshmallow",
+        "24" => "7.0 Nougat",
+        "25" => "7.1 Nougat",
+        "26" => "8.0 Oreo",
+        "27" => "8.1 Oreo",
+        "28" => "9 Pie",
+        "29" => "10 Q",
+        "30" => "11 R",
+        "31" => "12 S",
+        "32" => "12L",
+        "33" => "13 Tiramisu",
+        "34" => "14 UpsideDownCake",
+        "35" => "15 VanillaIceCream",
+        "36" => "16 Baklava",
+        _ => return None,
+    })
+}
+
+/// `API 34 (Android 14 UpsideDownCake)` style label.
+pub fn api_label(api: &str) -> String {
+    match android_version(api) {
+        Some(v) => format!("API {api} (Android {v})"),
+        None => format!("API {api}"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Avd {
     pub name: String,
@@ -17,7 +95,35 @@ pub struct Avd {
     pub device: Option<String>,
     pub resolution: Option<(u32, u32)>,
     pub ram_mb: Option<u32>,
+    pub density: Option<u32>,
+    pub play_store: bool,
+    pub form_factor: FormFactor,
+    /// Total size of the AVD directory in bytes.
+    pub disk_size: u64,
     pub config: BTreeMap<String, String>,
+}
+
+/// Sum of file sizes under `dir` (0 if unreadable).
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Human readable size (`1.5 GB`).
+pub fn format_size(bytes: u64) -> String {
+    const U: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let (mut v, mut i) = (bytes as f64, 0);
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
 /// Extract an API level / codename from `android-34`, or from a sysdir like
@@ -48,6 +154,12 @@ impl Avd {
             (Some(w), Some(h)) => Some((w, h)),
             _ => None,
         };
+        let device_name = get("hw.device.name").unwrap_or_default();
+        let tag = get("tag.id");
+        let play_store = get("PlayStore.enabled").is_some_and(|v| v == "true")
+            || tag.as_deref().is_some_and(|t| t.contains("playstore"));
+        let form_factor = FormFactor::classify(tag.as_deref(), &device_name);
+        let disk_size = dir_size(&dir);
         let display_name = get("avd.ini.displayname").unwrap_or_else(|| name.replace('_', " "));
         Avd {
             name: name.to_string(),
@@ -55,10 +167,14 @@ impl Avd {
             dir,
             api,
             abi,
-            tag: get("tag.id"),
-            device: get("hw.device.name"),
+            tag,
+            device: Some(device_name).filter(|d| !d.is_empty()),
             resolution,
             ram_mb: get("hw.ramSize").and_then(|v| v.trim_end_matches(['M', 'm']).parse().ok()),
+            density: get("hw.lcd.density").and_then(|v| v.parse().ok()),
+            play_store,
+            form_factor,
+            disk_size,
             config,
         }
     }
@@ -296,6 +412,9 @@ mod tests {
         assert_eq!(a.abi.as_deref(), Some("x86_64"));
         assert_eq!(a.resolution, Some((1080, 2400)));
         assert_eq!(a.ram_mb, Some(2048));
+        assert_eq!(a.form_factor, FormFactor::Phone);
+        assert!(a.disk_size > 0);
+        assert!(!a.play_store);
         fs::remove_dir_all(&h).unwrap();
     }
 
@@ -342,6 +461,18 @@ mod tests {
         assert_eq!(home.list().unwrap().len(), 1);
         assert!(!h.join("Copy_1.avd").exists());
         fs::remove_dir_all(&h).unwrap();
+    }
+
+    #[test]
+    fn form_factor_version_and_size() {
+        assert_eq!(FormFactor::classify(Some("android-tv"), "tv_1080p"), FormFactor::Tv);
+        assert_eq!(FormFactor::classify(Some("android-wear"), "wearos_small_round"), FormFactor::Wear);
+        assert_eq!(FormFactor::classify(Some("google_apis"), "pixel_tablet"), FormFactor::Tablet);
+        assert_eq!(FormFactor::classify(None, "pixel_7"), FormFactor::Phone);
+        assert_eq!(api_label("34"), "API 34 (Android 14 UpsideDownCake)");
+        assert_eq!(api_label("UpsideDownCake"), "API UpsideDownCake");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(10), "10 B");
     }
 
     #[test]
