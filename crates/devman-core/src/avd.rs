@@ -133,12 +133,8 @@ impl AvdHome {
     /// Remove an AVD (ini + data directory).
     pub fn delete(&self, name: &str) -> io::Result<()> {
         let avd = self.load(name)?;
-        // Safety: only remove directories that live under the AVD home.
-        if avd.dir.parent() == Some(self.root.as_path()) || avd.dir.starts_with(&self.root) {
-            if avd.dir.is_dir() {
-                fs::remove_dir_all(&avd.dir)?;
-            }
-        } else if avd.dir.join("config.ini").is_file() {
+        // Only remove a directory that really is an AVD (has config.ini).
+        if avd.dir.join("config.ini").is_file() {
             fs::remove_dir_all(&avd.dir)?;
         }
         fs::remove_file(self.ini_path(name))
@@ -175,6 +171,11 @@ impl AvdHome {
 
     /// Update (or add) keys in an AVD's config.ini, preserving other lines.
     pub fn update_config(&self, name: &str, updates: &BTreeMap<String, String>) -> io::Result<()> {
+        for (k, v) in updates {
+            if k.is_empty() || k.contains(['=', '\n', '\r']) || v.contains(['\n', '\r']) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid config entry: {k:?}")));
+            }
+        }
         let avd = self.load(name)?;
         update_ini_file(&avd.dir.join("config.ini"), updates)
     }
@@ -308,6 +309,9 @@ mod tests {
         let h = AvdHome::new("/tmp");
         assert!(h.load("../x").is_err());
         assert!(h.delete_snapshot("a", "..").is_err());
+        let mut u = BTreeMap::new();
+        u.insert("hw.ramSize".to_string(), "1\nhw.evil=1".to_string());
+        assert!(h.update_config("a", &u).is_err());
     }
 
     #[test]

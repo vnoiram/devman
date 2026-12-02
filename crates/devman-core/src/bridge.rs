@@ -141,7 +141,10 @@ impl AvdRepository for SdkBridge {
         if !device_id.is_empty() {
             args.extend(["-d", device_id]);
         }
-        let out = Self::check(self.cmdline(Tool::AvdManager, &args)?, "AVD 作成")?;
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        // avdmanager asks about a custom hardware profile; answer "no".
+        let out = self.runner.run_with_input(self.tool(Tool::AvdManager)?, &args, "no\n")?;
+        let out = Self::check(out, "AVD 作成")?;
         Ok(out.stdout)
     }
 
@@ -327,7 +330,7 @@ mod tests {
     }
 
     impl CommandRunner for Mock {
-        fn run(&self, program: &Path, args: &[String]) -> io::Result<Output> {
+        fn run_with_input(&self, program: &Path, args: &[String], _input: &str) -> io::Result<Output> {
             let line = format!("{} {}", program.file_name().unwrap().to_string_lossy(), args.join(" "));
             self.calls.lock().unwrap().push(line.clone());
             let rs = self.responses.lock().unwrap();

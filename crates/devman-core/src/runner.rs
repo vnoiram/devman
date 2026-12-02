@@ -19,7 +19,11 @@ impl Output {
 
 pub trait CommandRunner: Send + Sync {
     /// Run to completion, capturing output.
-    fn run(&self, program: &Path, args: &[String]) -> io::Result<Output>;
+    fn run(&self, program: &Path, args: &[String]) -> io::Result<Output> {
+        self.run_with_input(program, args, "")
+    }
+    /// Like `run`, feeding `input` to the child's stdin (then closing it).
+    fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output>;
     /// Run to completion, reporting each output line (split on `\n` / `\r`,
     /// stderr merged into stdout) as it arrives. Used for progress display.
     fn run_streaming(&self, program: &Path, args: &[String], on_line: &mut dyn FnMut(&str)) -> io::Result<i32>;
@@ -41,11 +45,17 @@ fn no_window(cmd: &mut Command) {
 fn no_window(_cmd: &mut Command) {}
 
 impl CommandRunner for SystemRunner {
-    fn run(&self, program: &Path, args: &[String]) -> io::Result<Output> {
+    fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output> {
+        use std::io::Write;
         let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::null());
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         no_window(&mut cmd);
-        let out = cmd.output()?;
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // Ignore EPIPE: the child may exit without reading its input.
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let out = child.wait_with_output()?;
         Ok(Output {
             status: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -121,8 +131,7 @@ impl CommandRunner for SystemRunner {
             use std::os::windows::process::CommandExt;
             const DETACHED_PROCESS: u32 = 0x0000_0008;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         }
         #[cfg(unix)]
         {
