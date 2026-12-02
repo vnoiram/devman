@@ -113,8 +113,19 @@ fn host_abi() -> &'static str {
     if cfg!(target_arch = "aarch64") { "arm64-v8a" } else { "x86_64" }
 }
 
+/// Theme-aware status colors (plain YELLOW / LIGHT_RED are unreadable on a light background).
+pub(super) fn ok_color(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode { egui::Color32::from_rgb(90, 210, 130) } else { egui::Color32::from_rgb(20, 130, 60) }
+}
+pub(super) fn warn_color(ui: &egui::Ui) -> egui::Color32 {
+    ui.visuals().warn_fg_color
+}
+pub(super) fn err_color(ui: &egui::Ui) -> egui::Color32 {
+    ui.visuals().error_fg_color
+}
+
 fn status_dot(ui: &mut egui::Ui, running: bool) {
-    let (c, tip) = if running { (egui::Color32::from_rgb(80, 200, 120), "起動中") } else { (egui::Color32::GRAY, "停止中") };
+    let (c, tip) = if running { (ok_color(ui), "起動中") } else { (ui.visuals().weak_text_color(), "停止中") };
     ui.colored_label(c, "●").on_hover_text(tip);
 }
 
@@ -288,7 +299,7 @@ impl App {
         });
         ui.separator();
         if let Some(e) = &self.adb_error {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("adb: {e}"));
+            ui.colored_label(err_color(ui), format!("adb: {e}"));
         }
         let devs: Vec<AdbDevice> = self.physical.iter().filter(|d| !d.is_emulator()).cloned().collect();
         if devs.is_empty() {
@@ -313,10 +324,10 @@ impl App {
                     _ => "-".into(),
                 });
                 let (txt, c) = match d.state {
-                    DeviceState::Device => ("Online", egui::Color32::from_rgb(80, 200, 120)),
-                    DeviceState::Unauthorized => ("Unauthorized（端末側で許可）", egui::Color32::YELLOW),
-                    DeviceState::Offline => ("Offline", egui::Color32::LIGHT_RED),
-                    DeviceState::Other => (d.raw_state.as_str(), egui::Color32::GRAY),
+                    DeviceState::Device => ("Online", ok_color(ui)),
+                    DeviceState::Unauthorized => ("Unauthorized（端末側で許可）", warn_color(ui)),
+                    DeviceState::Offline => ("Offline", err_color(ui)),
+                    DeviceState::Other => (d.raw_state.as_str(), ui.visuals().weak_text_color()),
                 };
                 ui.colored_label(c, txt);
                 if d.serial.contains(':') && ui.button("Disconnect").clicked() {

@@ -25,8 +25,109 @@ pub trait Downloader: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UreqDownloader;
 
+/// Resolve with the OS first; if that fails (seen in locked-down VMs where
+/// `nslookup` works but `getaddrinfo` does not), query public DNS servers over UDP.
+struct FallbackResolver;
+
+impl ureq::Resolver for FallbackResolver {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<std::net::SocketAddr>> {
+        use std::net::ToSocketAddrs;
+        let system_err = match netloc.to_socket_addrs() {
+            Ok(it) => {
+                let v: Vec<_> = it.collect();
+                if !v.is_empty() {
+                    return Ok(v);
+                }
+                io::Error::other("no addresses")
+            }
+            Err(e) => e,
+        };
+        let (host, port) = netloc.rsplit_once(':').ok_or_else(|| err(format!("不正なアドレス: {netloc}")))?;
+        let port: u16 = port.parse().map_err(|_| err(format!("不正なポート: {netloc}")))?;
+        for server in ["1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"] {
+            if let Ok(ips) = dns_lookup_a(host, server) {
+                if !ips.is_empty() {
+                    return Ok(ips.into_iter().map(|ip| std::net::SocketAddr::new(ip.into(), port)).collect());
+                }
+            }
+        }
+        Err(err(format!("名前解決に失敗しました: {host}（OS: {system_err}。公開 DNS への問い合わせも失敗）")))
+    }
+}
+
+/// Build a DNS A-record query packet.
+pub fn dns_build_query(id: u16, host: &str) -> io::Result<Vec<u8>> {
+    let mut q = Vec::with_capacity(host.len() + 18);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, 1 question
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(err(format!("不正なホスト名: {host}")));
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&[0, 1, 0, 1]); // A, IN
+    Ok(q)
+}
+
+fn dns_skip_name(buf: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = *buf.get(i)? as usize;
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            return Some(i + 2);
+        }
+        i += 1 + len;
+    }
+}
+
+/// Extract IPv4 addresses from a DNS response (follows CNAME chains implicitly).
+pub fn dns_parse_a(buf: &[u8], id: u16) -> io::Result<Vec<std::net::Ipv4Addr>> {
+    let bad = || err("DNS 応答が不正です");
+    if buf.len() < 12 || buf[0..2] != id.to_be_bytes() {
+        return Err(bad());
+    }
+    if buf[3] & 0x0F != 0 {
+        return Err(err(format!("DNS エラー (rcode {})", buf[3] & 0x0F)));
+    }
+    let (qd, an) = (u16::from_be_bytes([buf[4], buf[5]]), u16::from_be_bytes([buf[6], buf[7]]));
+    let mut i = 12;
+    for _ in 0..qd {
+        i = dns_skip_name(buf, i).ok_or_else(bad)? + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        i = dns_skip_name(buf, i).ok_or_else(bad)?;
+        let h = buf.get(i..i + 10).ok_or_else(bad)?;
+        let (ty, rdlen) = (u16::from_be_bytes([h[0], h[1]]), u16::from_be_bytes([h[8], h[9]]) as usize);
+        i += 10;
+        let rdata = buf.get(i..i + rdlen).ok_or_else(bad)?;
+        if ty == 1 && rdlen == 4 {
+            out.push(std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]));
+        }
+        i += rdlen;
+    }
+    Ok(out)
+}
+
+fn dns_lookup_a(host: &str, server: &str) -> io::Result<Vec<std::net::Ipv4Addr>> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    sock.connect(server)?;
+    let id = (std::process::id() as u16) ^ 0x5a5a;
+    sock.send(&dns_build_query(id, host)?)?;
+    let mut buf = [0u8; 1500];
+    let n = sock.recv(&mut buf)?;
+    dns_parse_a(&buf[..n], id)
+}
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .resolver(FallbackResolver)
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(60))
         .build()
@@ -587,6 +688,33 @@ mod tests {
         fs::write(&f, raw.into_inner().unwrap().finish().unwrap()).unwrap();
         assert!(extract_tar_gz_strip_first(&f, &root.join("out2")).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_udp_dns() {
+        assert!(!dns_lookup_a("dl.google.com", "1.1.1.1:53").unwrap().is_empty());
+    }
+
+    #[test]
+    fn dns_query_and_response_roundtrip() {
+        let q = dns_build_query(0x1234, "dl.google.com").unwrap();
+        assert_eq!(&q[..2], &[0x12, 0x34]);
+        assert_eq!(&q[12..], b"\x02dl\x06google\x03com\x00\x00\x01\x00\x01");
+        // header + question echoed + one CNAME (skipped) + one A record via name pointer
+        let mut r = q.clone();
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 2; // ancount
+        r.extend_from_slice(&[0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C]); // CNAME
+        r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 142, 250, 1, 2]);
+        assert_eq!(dns_parse_a(&r, 0x1234).unwrap(), vec![std::net::Ipv4Addr::new(142, 250, 1, 2)]);
+        assert!(dns_parse_a(&r, 0x9999).is_err());
+        let mut nx = r.clone();
+        nx[3] = 0x83;
+        assert!(dns_parse_a(&nx, 0x1234).is_err());
+        assert!(dns_build_query(1, "a..b").is_err());
+        assert!(dns_parse_a(&r[..20], 0x1234).is_err());
     }
 
     #[test]

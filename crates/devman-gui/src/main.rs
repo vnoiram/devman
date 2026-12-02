@@ -88,6 +88,7 @@ fn parse_args() -> Args {
 }
 
 fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
+    let zoom = std::env::var("DEVMAN_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.15).clamp(0.5, 3.0);
     let env = Env::from_process();
     let diag = Diagnostics::detect(args.sdk.as_deref(), &env);
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
@@ -112,6 +113,9 @@ fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
             if fonts::install_cjk_font(&cc.egui_ctx).is_none() {
                 eprintln!("no system CJK font found; Japanese text may not render");
             }
+            // Slightly larger text is easier to read, especially CJK glyphs at 100% scaling.
+            // Ctrl +/- adjusts it at runtime.
+            cc.egui_ctx.set_zoom_factor(zoom);
             Ok(Box::new(app::App::new(bridge, runner, env)))
         }),)
 }

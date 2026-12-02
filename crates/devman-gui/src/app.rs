@@ -20,7 +20,7 @@ enum Tab {
 }
 
 mod virtual_ui;
-use virtual_ui::{EditState, WizardState};
+use virtual_ui::{err_color, warn_color, EditState, WizardState};
 
 fn java_missing_for(env: &Env) -> bool {
     let jh = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from);
@@ -216,15 +216,15 @@ impl App {
             for t in &d.tools {
                 match &t.path {
                     Some(p) => ui.label(format!("✔ {}: {}", t.tool.name(), p.display())),
-                    None => ui.colored_label(egui::Color32::LIGHT_RED, format!("✘ {}: 未検出", t.tool.name())),
+                    None => ui.colored_label(err_color(ui), format!("✘ {}: 未検出", t.tool.name())),
                 };
             }
             for p in &problems {
-                ui.colored_label(egui::Color32::YELLOW, p);
+                ui.colored_label(warn_color(ui), p);
             }
             let java_missing = self.java_missing;
             if java_missing {
-                ui.colored_label(egui::Color32::YELLOW, "Java が見つかりません（AVD 作成・イメージ導入に必要）");
+                ui.colored_label(warn_color(ui), "Java が見つかりません（AVD 作成・イメージ導入に必要）");
             }
             let need_setup = !d.sdk_exists || d.tool(devman_core::sdk::Tool::SdkManager).is_none() || java_missing;
             if need_setup && ui.button("SDK / JDK をダウンロードしてセットアップ…").clicked() {
@@ -303,7 +303,7 @@ impl App {
                 ui.label("ライセンス情報を取得中…");
             }
             if let Some(e) = &self.setup.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("エラー: {e}"));
+                ui.colored_label(err_color(ui), format!("エラー: {e}"));
             }
             if let Some((m, jdk)) = &self.setup.info {
                 ui.label(format!("Android SDK Command-line Tools（約 {:.0} MB）、platform-tools、emulator を導入します。", mb(m.cmdline_tools.size)));

@@ -3,9 +3,9 @@
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
 const CANDIDATES: &[&str] = &[
-    // Windows
-    r"C:\Windows\Fonts\YuGothM.ttc",
+    // Windows (Meiryo UI renders more cleanly than Yu Gothic at small sizes)
     r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\YuGothM.ttc",
     r"C:\Windows\Fonts\msgothic.ttc",
     // Linux
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
@@ -20,8 +20,11 @@ const CANDIDATES: &[&str] = &[
 
 /// Add the first available system CJK font as a fallback for all families.
 /// Returns the path used, if any.
-pub fn install_cjk_font(ctx: &egui::Context) -> Option<&'static str> {
-    for path in CANDIDATES {
+pub fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
+    // `DEVMAN_FONT=<path>` overrides the search.
+    let custom = std::env::var("DEVMAN_FONT").ok();
+    let candidates = custom.iter().map(|s| s.as_str()).chain(CANDIDATES.iter().copied());
+    for path in candidates {
         let Ok(bytes) = std::fs::read(path) else { continue };
         let mut fonts = FontDefinitions::default();
         fonts.font_data.insert("cjk".into(), std::sync::Arc::new(FontData::from_owned(bytes)));
@@ -29,7 +32,7 @@ pub fn install_cjk_font(ctx: &egui::Context) -> Option<&'static str> {
             fonts.families.entry(family).or_default().push("cjk".into());
         }
         ctx.set_fonts(fonts);
-        return Some(path);
+        return Some(path.to_string());
     }
     None
 }
