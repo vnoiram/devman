@@ -495,6 +495,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl App {
+    fn frame(&mut self, ctx: &egui::Context) {
         self.drain(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             self.diagnostics_ui(ui);
@@ -515,5 +521,33 @@ impl eframe::App for App {
             Tab::Pair => self.pair_tab(ui, ctx),
         });
         self.windows_ui(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devman_core::{Diagnostics, Env, SystemRunner};
+
+    #[test]
+    fn renders_every_tab_and_dialog_headless() {
+        let dir = std::env::temp_dir().join(format!("devman-gui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = Env::for_test(&[("ANDROID_AVD_HOME", dir.to_str().unwrap())], None, None);
+        let diag = Diagnostics::detect_for(Some(&dir), &env, false);
+        let bridge = Arc::new(SdkBridge::new(diag, dir.join("logs"), Arc::new(SystemRunner)));
+        let mut app = App::new(bridge);
+        let ctx = egui::Context::default();
+        app.wizard.open = true;
+        app.edit = Some(EditState { name: "a".into(), ram: "1".into(), storage: "".into(), gpu: "auto".into() });
+        app.dup = Some(("a".into(), "b".into()));
+        app.confirm_delete = Some("a".into());
+        app.snapshots = Some(("a".into(), vec!["s".into()]));
+        app.log_view = Some("a".into());
+        for tab in [Tab::Virtual, Tab::Physical, Tab::Images, Tab::Pair] {
+            app.tab = tab;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.frame(ctx));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
