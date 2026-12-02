@@ -88,7 +88,7 @@ fn parse_args() -> Args {
 }
 
 fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
-    let zoom = std::env::var("DEVMAN_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.15).clamp(0.5, 3.0);
+    let zoom = std::env::var("DEVMAN_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.5, 3.0);
     let env = Env::from_process();
     let diag = Diagnostics::detect(args.sdk.as_deref(), &env);
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
@@ -113,8 +113,8 @@ fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
             if fonts::install_cjk_font(&cc.egui_ctx).is_none() {
                 eprintln!("no system CJK font found; Japanese text may not render");
             }
-            // Slightly larger text is easier to read, especially CJK glyphs at 100% scaling.
-            // Ctrl +/- adjusts it at runtime.
+            // Zoom stays at 1.0 by default: fractional scaling makes text blurry, so larger
+            // text is done via font sizes instead. Ctrl +/- (or DEVMAN_ZOOM) still works.
             cc.egui_ctx.set_zoom_factor(zoom);
             cc.egui_ctx.style_mut(|s| {
                 // Roomier layout: easier to click and read.
@@ -124,6 +124,16 @@ fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
                 s.spacing.window_margin = eframe::egui::Margin::same(16);
                 s.spacing.menu_margin = eframe::egui::Margin::same(10);
                 s.spacing.indent = 22.0;
+                use eframe::egui::{FontId, TextStyle};
+                for (style, size) in [
+                    (TextStyle::Small, 12.0),
+                    (TextStyle::Body, 15.0),
+                    (TextStyle::Button, 15.0),
+                    (TextStyle::Monospace, 14.0),
+                    (TextStyle::Heading, 21.0),
+                ] {
+                    s.text_styles.insert(style, FontId::new(size, s.text_styles[&style].family.clone()));
+                }
             });
             Ok(Box::new(app::App::new(bridge, runner, env)))
         }),)
