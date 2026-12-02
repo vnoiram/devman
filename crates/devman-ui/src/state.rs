@@ -135,6 +135,8 @@ pub struct State {
     filter: usize,
     defs: Vec<DeviceDefinition>,
     images: Vec<SystemImage>,
+    defs_loaded: bool,
+    images_loaded: bool,
     progress: String,
     java_missing: bool,
     vc_missing: bool,
@@ -171,6 +173,8 @@ impl State {
             filter: 0,
             defs: vec![],
             images: vec![],
+            defs_loaded: false,
+            images_loaded: false,
             progress: String::new(),
             java_missing,
             vc_missing,
@@ -533,12 +537,14 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
         }
         Event::Defs(d) => {
             st.borrow_mut().defs = d;
+            st.borrow_mut().defs_loaded = true;
             wizard_refresh(&mut st.borrow_mut());
         }
         Event::Images(i) => {
             {
                 let mut s = st.borrow_mut();
                 s.images = i;
+                s.images_loaded = true;
                 wizard_refresh(&mut s);
             }
             refresh_lists(ui, &st.borrow());
@@ -1005,7 +1011,8 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
 
 /// Push wizard state (filtered lists, flags) into the dialog.
 fn wizard_refresh(s: &mut State) {
-    let State { wizard, defs, images, progress, .. } = s;
+    let State { wizard, defs, images, progress, defs_loaded, images_loaded, .. } = s;
+    let (defs_loaded, images_loaded) = (*defs_loaded, *images_loaded);
     let Some(w) = wizard else { return };
     let category = FormFactor::ALL.get(w.category.max(0) as usize).copied().unwrap_or_default();
     let q = w.search.to_lowercase();
@@ -1022,7 +1029,7 @@ fn wizard_refresh(s: &mut State) {
             .map(|&i| DefRow { name: ss(&defs[i].name), oem: ss(&defs[i].oem), selected: w.device == Some(i) })
             .collect(),
     ));
-    w.win.set_defs_note(ss(if defs.is_empty() { "デバイス定義を読み込み中…（avdmanager と Java が必要です）" } else { "" }));
+    w.win.set_defs_note(ss(if !defs_loaded { "デバイス定義を読み込み中…（avdmanager と Java が必要です）" } else if w.visible_defs.is_empty() { "該当するデバイス定義がありません" } else { "" }));
 
     let form = w.device.and_then(|i| defs.get(i)).map(|d| d.form_factor()).unwrap_or(FormFactor::Phone);
     let mut vis: Vec<usize> = images
@@ -1040,7 +1047,15 @@ fn wizard_refresh(s: &mut State) {
     w.visible_images = vis;
     let shown: Vec<&SystemImage> = w.visible_images.iter().map(|&i| &images[i]).collect();
     w.win.set_images(model(image_rows(&shown, w.image.as_deref())));
-    w.win.set_images_note(ss(if images.is_empty() { "システムイメージ一覧を読み込み中…（sdkmanager と Java が必要です）" } else { "" }));
+    w.win.set_images_note(ss(if !images_loaded {
+        "システムイメージ一覧を読み込み中…（sdkmanager と Java が必要です）".to_string()
+    } else if images.is_empty() {
+        "システムイメージが見つかりませんでした（ネットワークや sdkmanager の出力を確認してください）".to_string()
+    } else if w.visible_images.is_empty() {
+        format!("このタブに該当するイメージがありません（全 {} 件。他のタブを確認してください）", images.len())
+    } else {
+        String::new()
+    }));
     w.win.set_progress_text(ss(progress.as_str()));
 
     w.win.set_step(w.step);
