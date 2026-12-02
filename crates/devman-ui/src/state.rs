@@ -102,7 +102,8 @@ struct LogCtx {
 
 struct SetupCtx {
     win: SetupDialog,
-    info: Option<(Manifest, Option<JdkPackage>)>,
+    info: Option<(Option<Manifest>, Option<JdkPackage>)>,
+    needs_vc: bool,
     log: Vec<String>,
 }
 
@@ -136,6 +137,7 @@ pub struct State {
     images: Vec<SystemImage>,
     progress: String,
     java_missing: bool,
+    vc_missing: bool,
     refreshing: bool,
     edit: Option<EditCtx>,
     details: Option<DetailsDialog>,
@@ -155,6 +157,7 @@ fn java_missing_for(env: &Env) -> bool {
 impl State {
     pub fn new(bridge: Arc<SdkBridge>, runner: Arc<SystemRunner>, env: Env, tx: Sender<Event>) -> Self {
         let java_missing = java_missing_for(&env);
+        let vc_missing = installer::needs_vcredist();
         Self {
             bridge,
             runner,
@@ -170,6 +173,7 @@ impl State {
             images: vec![],
             progress: String::new(),
             java_missing,
+            vc_missing,
             refreshing: false,
             edit: None,
             details: None,
@@ -207,6 +211,9 @@ pub fn sync_diagnostics(ui: &MainWindow, st: &State) {
     if st.java_missing {
         missing.push("Java (JDK)");
     }
+    if st.vc_missing {
+        missing.push("Visual C++ ランタイム");
+    }
     ui.set_setup_needed(!missing.is_empty());
     ui.set_setup_missing(ss(missing.join("、")));
 
@@ -220,6 +227,9 @@ pub fn sync_diagnostics(ui: &MainWindow, st: &State) {
         });
     }
     lines.push(format!("Java: {}", if st.java_missing { "未検出" } else { "OK" }));
+    if cfg!(windows) {
+        lines.push(format!("Visual C++ ランタイム: {}", if st.vc_missing { "未検出" } else { "OK" }));
+    }
     lines.extend(d.problems());
     ui.set_diag_text(ss(lines.join("\n")));
 }
@@ -487,6 +497,7 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             request_refresh(ui, st);
         }
         Event::Error(e) => {
+            eprintln!("error: {e}");
             st.borrow_mut().refreshing = false;
             set_status(ui, format!("エラー: {e}"));
             if let Some(sc) = &mut st.borrow_mut().setup {
@@ -533,6 +544,7 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             }
         }
         Event::SetupLog(l) => {
+            eprintln!("setup: {l}");
             if let Some(sc) = &mut st.borrow_mut().setup {
                 sc.log.push(l);
                 if sc.log.len() > 200 {
@@ -551,8 +563,17 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
                     let diag = Diagnostics::detect(root.as_deref(), &s.env);
                     s.bridge = Arc::new(s.bridge.rebuild(diag));
                     s.java_missing = java_missing_for(&s.env);
+                    s.vc_missing = installer::needs_vcredist();
+                    let mut report = vec!["セットアップが完了しました。".to_string()];
+                    report.extend(s.bridge.diag.problems().into_iter().map(|p| format!("注意: {p}")));
+                    if s.vc_missing {
+                        report.push("注意: Visual C++ ランタイムがまだ見つかりません（再起動が必要な場合があります）".into());
+                    }
+                    for line in &report {
+                        eprintln!("setup: {line}");
+                    }
                     if let Some(sc) = &mut s.setup {
-                        sc.log.push("セットアップが完了しました。".into());
+                        sc.log.extend(report);
                         sc.win.set_log(ss(sc.log.join("\n")));
                         sc.win.set_running(false);
                         sc.win.set_done(true);
@@ -752,13 +773,25 @@ fn open_log(st: &Shared, name: &str) {
 
 // ----------------------------------------------------------------------- setup
 
+fn needs_sdk(st: &State) -> bool {
+    let d = &st.bridge.diag;
+    !d.sdk_exists || d.tools.iter().any(|t| t.path.is_none())
+}
+
 fn open_setup(_ui: &MainWindow, st: &Shared) {
     let win = SetupDialog::new().expect("dialog");
-    {
+    let (need_sdk, need_jdk, need_vc) = {
         let s = st.borrow();
-        win.set_destination(ss(s.sdk_install_dir().map(|p| p.display().to_string()).unwrap_or_default()));
-        win.set_loading(true);
-        win.set_needs_jdk(s.java_missing);
+        (needs_sdk(&s), s.java_missing, s.vc_missing)
+    };
+    win.set_destination(ss(st.borrow().sdk_install_dir().and_then(|p| p.parent().map(|p| p.display().to_string())).unwrap_or_default()));
+    win.set_loading(true);
+    win.set_needs_sdk(need_sdk);
+    win.set_needs_jdk(need_jdk);
+    win.set_needs_vc(need_vc);
+    if need_vc {
+        win.set_vc_summary(ss("（Android SDK の adb / emulator に必要）"));
+        win.set_vc_license(ss(installer::VCREDIST_NOTICE));
     }
     win.on_begin({
         let st = st.clone();
@@ -769,13 +802,16 @@ fn open_setup(_ui: &MainWindow, st: &Shared) {
             let tx = s.tx.clone();
             if let Some(sc) = &mut s.setup {
                 let Some((manifest, jdk)) = sc.info.clone() else { return };
-                // Both licenses must have been accepted individually in the dialog.
-                if !sc.win.get_sdk_accepted() || (jdk.is_some() && !sc.win.get_jdk_accepted()) {
+                // Each component's license must have been accepted individually.
+                let ok = (manifest.is_none() || sc.win.get_sdk_accepted())
+                    && (jdk.is_none() || sc.win.get_jdk_accepted())
+                    && (!sc.needs_vc || sc.win.get_vc_accepted());
+                if !ok {
                     return;
                 }
                 sc.win.set_running(true);
                 sc.win.set_error(ss(""));
-                worker::spawn_setup(SetupJob { runner, manifest, jdk, sdk_root, jdk_dir }, tx);
+                worker::spawn_setup(SetupJob { runner, manifest, jdk, vcredist: sc.needs_vc, sdk_root, jdk_dir }, tx);
             }
         }
     });
@@ -788,20 +824,22 @@ fn open_setup(_ui: &MainWindow, st: &Shared) {
         }
     });
     let _ = win.show();
-    let need_jdk = st.borrow().java_missing;
-    st.borrow_mut().setup = Some(SetupCtx { win, info: None, log: vec![] });
-    st.borrow().send(Cmd::FetchSetupInfo { need_jdk });
+    st.borrow_mut().setup = Some(SetupCtx { win, info: None, needs_vc: need_vc, log: vec![] });
+    st.borrow().send(Cmd::FetchSetupInfo { need_sdk, need_jdk });
 }
 
-fn setup_info(st: &Shared, manifest: Manifest, jdk: Option<JdkPackage>) {
+fn setup_info(st: &Shared, manifest: Option<Manifest>, jdk: Option<JdkPackage>) {
     let mut s = st.borrow_mut();
     let Some(sc) = &mut s.setup else { return };
     let mb = |n: u64| n as f64 / 1_048_576.0;
     sc.win.set_loading(false);
     sc.win.set_has_info(true);
-    sc.win.set_license(ss(&manifest.license_text));
-    sc.win.set_sdk_summary(ss(format!("Command-line Tools（約 {:.0} MB）、platform-tools、emulator を導入します", mb(manifest.cmdline_tools.size))));
+    sc.win.set_needs_sdk(manifest.is_some());
     sc.win.set_needs_jdk(jdk.is_some());
+    if let Some(m) = &manifest {
+        sc.win.set_license(ss(&m.license_text));
+        sc.win.set_sdk_summary(ss(format!("Command-line Tools（約 {:.0} MB）、platform-tools、emulator を導入します", mb(m.cmdline_tools.size))));
+    }
     if let Some(j) = &jdk {
         sc.win.set_jdk_summary(ss(format!("Eclipse Temurin（OpenJDK）{}（約 {:.0} MB）をデータフォルダの jdk に導入します", installer::JDK_VERSION, mb(j.size))));
         sc.win.set_jdk_license(ss(installer::JDK_NOTICE));
@@ -1096,7 +1134,7 @@ mod tests {
 
         ui.invoke_open_setup();
         let manifest = Manifest { license_text: "license".into(), cmdline_tools: installer::Archive { url: "u".into(), size: 10 << 20, sha1: "s".into() } };
-        handle_event(&ui, &st, Event::SetupInfo { manifest, jdk: None });
+        handle_event(&ui, &st, Event::SetupInfo { manifest: Some(manifest), jdk: None });
         let s = st.borrow();
         let sc = s.setup.as_ref().unwrap();
         assert!(sc.win.get_has_info());
@@ -1201,7 +1239,7 @@ mod snapshot {
         ui.invoke_open_setup();
         let manifest = Manifest { license_text: "Terms and Conditions\n\nThis is the Android Software Development Kit License Agreement\n\n1. Introduction ...".into(), cmdline_tools: installer::Archive { url: "u".into(), size: 148 << 20, sha1: "s".into() } };
         let jdk = JdkPackage { name: "x.zip".into(), url: "u".into(), sha256: "s".into(), size: 190 << 20 };
-        handle_event(&ui, &st, Event::SetupInfo { manifest, jdk: Some(jdk) });
+        handle_event(&ui, &st, Event::SetupInfo { manifest: Some(manifest), jdk: Some(jdk) });
         let wins = WINDOWS.with(|l| l.borrow().clone());
         save(&dir, "setup", wins.last().unwrap(), 760, 700);
     }

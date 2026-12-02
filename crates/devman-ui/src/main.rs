@@ -50,6 +50,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let st = Rc::new(RefCell::new(state::State::new(bridge, runner, env, tx)));
     state::wire(&ui, &st);
     state::sync_diagnostics(&ui, &st.borrow());
+    eprintln!("{}", ui.get_diag_text());
 
     // Worker events are applied on the UI thread.
     let poll = slint::Timer::default();

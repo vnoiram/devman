@@ -28,7 +28,7 @@ pub enum Cmd {
     InstallImage(String),
     Pair(String, String),
     Connect(String),
-    FetchSetupInfo { need_jdk: bool },
+    FetchSetupInfo { need_sdk: bool, need_jdk: bool },
 }
 
 pub enum Event {
@@ -40,7 +40,7 @@ pub enum Event {
     Images(Vec<SystemImage>),
     Progress(String),
     Props(String, devman_core::DeviceProps),
-    SetupInfo { manifest: Manifest, jdk: Option<JdkPackage> },
+    SetupInfo { manifest: Option<Manifest>, jdk: Option<JdkPackage> },
     SetupProgress { label: String, done: u64, total: Option<u64> },
     SetupLog(String),
     SetupDone(Result<(), String>),
@@ -130,9 +130,9 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 Ok(m) => send(Event::Status(m)),
                 Err(e) => send(Event::Error(e.to_string())),
             },
-            Cmd::FetchSetupInfo { need_jdk } => {
+            Cmd::FetchSetupInfo { need_sdk, need_jdk } => {
                 let http = UreqDownloader;
-                let manifest = installer::fetch_manifest(&http);
+                let manifest = if need_sdk { installer::fetch_manifest(&http).map(Some) } else { Ok(None) };
                 let jdk = if need_jdk { installer::fetch_jdk(&http).map(Some) } else { Ok(None) };
                 match (manifest, jdk) {
                     (Ok(manifest), Ok(jdk)) => send(Event::SetupInfo { manifest, jdk }),
@@ -149,40 +149,55 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
 
 pub struct SetupJob {
     pub runner: Arc<SystemRunner>,
-    pub manifest: Manifest,
+    /// Install the Android command-line tools (+ platform-tools, emulator).
+    pub manifest: Option<Manifest>,
     pub jdk: Option<JdkPackage>,
+    /// Install the Visual C++ runtime (Windows).
+    pub vcredist: bool,
     pub sdk_root: PathBuf,
     pub jdk_dir: PathBuf,
 }
 
-/// Install JDK (optional), command-line tools, accept licenses, then
-/// platform-tools and emulator. Call only after the user accepted the licenses.
+/// Install the requested components. Call only after the user accepted each
+/// component's license individually.
 pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
     std::thread::spawn(move || {
         let send = |e: Event| {
             let _ = tx.send(e);
         };
         let http = UreqDownloader;
+        let progress = |label: &str| {
+            let (tx, label) = (tx.clone(), label.to_string());
+            move |d: u64, t: Option<u64>| {
+                let _ = tx.send(Event::SetupProgress { label: label.clone(), done: d, total: t });
+            }
+        };
         let res = (|| -> std::io::Result<()> {
+            if job.vcredist {
+                send(Event::SetupLog("Visual C++ ランタイムをダウンロード中…（インストール時に管理者権限の確認が出ます）".into()));
+                let work = job.sdk_root.parent().unwrap_or(&job.sdk_root).join(".vcredist");
+                installer::install_vcredist(&http, &*job.runner, &work, &mut progress("Visual C++ ランタイム"))?;
+                send(Event::SetupLog("Visual C++ ランタイムをインストールしました".into()));
+            }
             if let Some(j) = &job.jdk {
                 send(Event::SetupLog("JDK をダウンロード中…".into()));
-                installer::install_jdk(&http, j, &job.jdk_dir, &mut |d, t| {
-                    send(Event::SetupProgress { label: "JDK".into(), done: d, total: t })
-                })?;
+                installer::install_jdk(&http, j, &job.jdk_dir, &mut progress("JDK"))?;
+                send(Event::SetupLog("JDK をインストールしました".into()));
             }
             if let Some(h) = installer::local_java_home(&job.jdk_dir) {
                 job.runner.set_java_home(Some(h));
             }
-            std::fs::create_dir_all(&job.sdk_root)?;
-            let inst = SdkInstaller { http: &http, runner: &*job.runner, root: job.sdk_root.clone() };
-            send(Event::SetupLog("Command-line Tools をダウンロード中…".into()));
-            inst.install_cmdline_tools(&job.manifest, &mut |d, t| {
-                send(Event::SetupProgress { label: "Command-line Tools".into(), done: d, total: t })
-            })?;
-            send(Event::SetupLog("ライセンスを処理中…".into()));
-            inst.accept_licenses()?;
-            send(Event::SetupLog("platform-tools / emulator をインストール中…".into()));
-            inst.install_packages(&["platform-tools", "emulator"], &mut |l| send(Event::SetupLog(l.to_string())))
+            if let Some(manifest) = &job.manifest {
+                std::fs::create_dir_all(&job.sdk_root)?;
+                let inst = SdkInstaller { http: &http, runner: &*job.runner, root: job.sdk_root.clone() };
+                send(Event::SetupLog("Command-line Tools をダウンロード中…".into()));
+                inst.install_cmdline_tools(manifest, &mut progress("Command-line Tools"))?;
+                send(Event::SetupLog("ライセンスを処理中…".into()));
+                inst.accept_licenses()?;
+                send(Event::SetupLog("platform-tools / emulator をインストール中…".into()));
+                inst.install_packages(&["platform-tools", "emulator"], &mut |l| send(Event::SetupLog(l.to_string())))?;
+            }
+            Ok(())
         })();
         send(Event::SetupDone(res.map_err(|e| e.to_string())));
     });

@@ -18,10 +18,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo test --workspace
-      - run: cargo build --release -p devman-gui
+      - run: cargo build --release -p devman-ui
       - uses: actions/upload-artifact@v4
         with:
           name: devman-${{ runner.os }}

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Lightweight standalone Android Device Manager (unofficial) — Slint UI"
 
 [[bin]]
-name = "devman-slint"
+name = "devman"
 path = "src/main.rs"
 
 [dependencies]

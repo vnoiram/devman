@@ -475,6 +475,72 @@ pub fn local_java_home(jdk_dir: &Path) -> Option<PathBuf> {
     jdk_dir.join("bin").join(exe).is_file().then(|| jdk_dir.to_path_buf())
 }
 
+// ------------------------------------------------------- Visual C++ runtime
+
+pub const VCREDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+pub const VCREDIST_NOTICE: &str = "Microsoft Visual C++ 再頒布可能パッケージ（x64）。Android SDK の adb / emulator などが必要とします。\nMicrosoft ソフトウェア ライセンス条項が適用されます: https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist\nインストールには管理者権限（UAC の確認）が必要です。署名（Microsoft）を検証してから実行します。";
+
+/// DLLs the Android SDK's native tools load from the VC++ runtime.
+const VC_DLLS: [&str; 3] = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"];
+
+/// True if any of the VC++ runtime DLLs is absent from `system32`.
+pub fn vcredist_missing(system32: &Path) -> bool {
+    VC_DLLS.iter().any(|d| !system32.join(d).is_file())
+}
+
+/// Windows only: is the VC++ runtime missing on this machine?
+pub fn needs_vcredist() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).map(PathBuf::from);
+    root.is_none_or(|r| vcredist_missing(&r.join("System32")))
+}
+
+fn ps_quote(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', "''"))
+}
+
+fn powershell(runner: &dyn CommandRunner, script: &str) -> io::Result<crate::runner::Output> {
+    let args: Vec<String> = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script].iter().map(|s| s.to_string()).collect();
+    runner.run(Path::new("powershell.exe"), &args)
+}
+
+/// Download the VC++ redistributable, verify its Microsoft signature, and
+/// install it silently with elevation (UAC prompt).
+pub fn install_vcredist(
+    http: &dyn Downloader,
+    runner: &dyn CommandRunner,
+    work_dir: &Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> io::Result<()> {
+    fs::create_dir_all(work_dir)?;
+    let exe = work_dir.join("vc_redist.x64.exe");
+    let result = (|| {
+        http.download(VCREDIST_URL, &exe, on_progress)?;
+        let q = ps_quote(&exe);
+        let verify = format!(
+            "$s = Get-AuthenticodeSignature -LiteralPath {q}; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {{ [Console]::Error.WriteLine('署名の検証に失敗しました'); exit 1 }}"
+        );
+        let out = powershell(runner, &verify)?;
+        if !out.success() {
+            return Err(err("Visual C++ インストーラーの署名を検証できませんでした"));
+        }
+        let install = format!(
+            "try {{ $p = Start-Process -FilePath {q} -ArgumentList '/quiet','/norestart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+        );
+        let out = powershell(runner, &install)?;
+        // Same switches/codes as the winget and Chocolatey packages: `/quiet /norestart`;
+        // 0 = ok, 3010/1641 = ok (restart needed), 1638 = same or newer version already installed.
+        match out.status {
+            0 | 3010 | 1641 | 1638 => Ok(()),
+            code => Err(err(format!("Visual C++ のインストールに失敗しました（終了コード {code}）: {}", out.stderr.trim()))),
+        }
+    })();
+    let _ = fs::remove_file(&exe);
+    result
+}
+
 /// Whether a Java runtime (needed by sdkmanager/avdmanager) can be found.
 pub fn java_available(java_home: Option<&Path>, path_var: Option<&std::ffi::OsStr>) -> bool {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
@@ -715,6 +781,42 @@ mod tests {
         assert!(dns_parse_a(&nx, 0x1234).is_err());
         assert!(dns_build_query(1, "a..b").is_err());
         assert!(dns_parse_a(&r[..20], 0x1234).is_err());
+    }
+
+    #[test]
+    fn vcredist_detection_and_install() {
+        let d = tmp("vc");
+        assert!(vcredist_missing(&d));
+        for f in VC_DLLS {
+            fs::write(d.join(f), "").unwrap();
+        }
+        assert!(!vcredist_missing(&d));
+        fs::remove_file(d.join("msvcp140.dll")).unwrap();
+        assert!(vcredist_missing(&d));
+
+        struct Ps(Mutex<Vec<String>>, i32);
+        impl CommandRunner for Ps {
+            fn run_with_input(&self, p: &Path, a: &[String], _: &str) -> io::Result<Output> {
+                self.0.lock().unwrap().push(format!("{} {}", p.display(), a.last().cloned().unwrap_or_default()));
+                Ok(Output { status: if a.last().is_some_and(|s| s.contains("Start-Process")) { self.1 } else { 0 }, ..Default::default() })
+            }
+            fn run_streaming(&self, _: &Path, _: &[String], _: &mut dyn FnMut(&str)) -> io::Result<i32> {
+                Ok(0)
+            }
+            fn spawn_detached(&self, _: &Path, _: &[String], _: Option<&Path>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let http = MockHttp(b"exe".to_vec());
+        let ok = Ps(Mutex::new(vec![]), 3010);
+        install_vcredist(&http, &ok, &d.join("work"), &mut |_, _| {}).unwrap();
+        let calls = ok.0.lock().unwrap().clone();
+        assert!(calls[0].contains("Get-AuthenticodeSignature") && calls[0].contains("Microsoft Corporation"));
+        assert!(calls[1].contains("-Verb RunAs") && calls[1].contains("'/quiet','/norestart'"));
+        assert!(!d.join("work/vc_redist.x64.exe").exists());
+        let bad = Ps(Mutex::new(vec![]), 1603);
+        assert!(install_vcredist(&http, &bad, &d.join("work"), &mut |_, _| {}).is_err());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

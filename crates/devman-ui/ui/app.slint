@@ -578,10 +578,10 @@ export component LogDialog inherits Window {
 }
 
 export component SetupDialog inherits Window {
-    title: "SDK セットアップ";
+    title: "セットアップ";
     default-font-family: Style.font;
-    preferred-width: 760px;
-    preferred-height: 700px;
+    preferred-width: 780px;
+    preferred-height: 760px;
     in property <string> destination;
     in property <bool> loading;
     in property <bool> running;
@@ -592,45 +592,82 @@ export component SetupDialog inherits Window {
     in property <string> log;
     in property <float> progress: -1;
     in property <string> progress-label;
+    in property <bool> needs-sdk;
     in property <bool> needs-jdk;
+    in property <bool> needs-vc;
     in property <string> sdk-summary;
     in property <string> jdk-summary;
     in property <string> jdk-license;
+    in property <string> vc-summary;
+    in property <string> vc-license;
     in-out property <bool> sdk-accepted;
     in-out property <bool> jdk-accepted;
+    in-out property <bool> vc-accepted;
     callback begin();
     callback dismiss();
+
     VerticalLayout {
         padding: Style.pad;
         spacing: Style.gap;
-        Text { text: "SDK / JDK のセットアップ"; font-size: 18px; font-weight: 700; }
+        Text { text: "セットアップ"; font-size: 18px; font-weight: 700; }
         Text { text: "インストール先: " + root.destination; wrap: word-wrap; color: Palette.foreground.with-alpha(0.7); }
         if root.loading: Text { text: "ライセンス情報を取得中…"; }
         if root.error != "": Text { text: "エラー: " + root.error; color: Style.err; wrap: word-wrap; }
-        if root.has-info: Text { text: "① Android SDK  " + root.sdk-summary; font-weight: 700; wrap: word-wrap; }
-        if root.has-info: TextEdit { text: root.license; read-only: true; font-size: 12px; vertical-stretch: 1; }
-        if root.has-info: CheckBox {
-            text: "Android Software Development Kit License Agreement に同意します";
-            checked <=> root.sdk-accepted;
-            enabled: !root.running && !root.done;
+        Text {
+            text: "各コンポーネントのライセンスに個別に同意してください。";
+            color: Palette.foreground.with-alpha(0.7);
+            wrap: word-wrap;
         }
-        if root.has-info && root.needs-jdk: Text { text: "② JDK  " + root.jdk-summary; font-weight: 700; wrap: word-wrap; }
-        if root.has-info && root.needs-jdk: TextEdit { text: root.jdk-license; read-only: true; font-size: 12px; height: 110px; }
-        if root.has-info && root.needs-jdk: CheckBox {
-            text: "Eclipse Temurin (OpenJDK) のライセンス（GPLv2 + Classpath Exception）に同意します";
-            checked <=> root.jdk-accepted;
-            enabled: !root.running && !root.done;
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: Style.gap;
+                alignment: start;
+                if root.has-info && root.needs-sdk: VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text { text: "Android SDK  " + root.sdk-summary; font-weight: 700; wrap: word-wrap; }
+                    TextEdit { text: root.license; read-only: true; font-size: 12px; height: 200px; }
+                    CheckBox {
+                        text: "Android Software Development Kit License Agreement に同意します";
+                        checked <=> root.sdk-accepted;
+                        enabled: !root.running && !root.done;
+                    }
+                }
+                if root.has-info && root.needs-jdk: VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text { text: "JDK  " + root.jdk-summary; font-weight: 700; wrap: word-wrap; }
+                    TextEdit { text: root.jdk-license; read-only: true; font-size: 12px; height: 90px; }
+                    CheckBox {
+                        text: "Eclipse Temurin (OpenJDK) のライセンス（GPLv2 + Classpath Exception）に同意します";
+                        checked <=> root.jdk-accepted;
+                        enabled: !root.running && !root.done;
+                    }
+                }
+                if root.has-info && root.needs-vc: VerticalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text { text: "Visual C++ ランタイム  " + root.vc-summary; font-weight: 700; wrap: word-wrap; }
+                    TextEdit { text: root.vc-license; read-only: true; font-size: 12px; height: 110px; }
+                    CheckBox {
+                        text: "Microsoft ソフトウェア ライセンス条項に同意します";
+                        checked <=> root.vc-accepted;
+                        enabled: !root.running && !root.done;
+                    }
+                }
+                if root.log != "": TextEdit { text: root.log; read-only: true; font-size: 12px; height: 150px; }
+            }
         }
-        if root.running: Text { text: root.progress-label; }
+        if root.running: Text { text: root.progress-label; overflow: elide; }
         if root.running: ProgressIndicator { progress: root.progress < 0 ? 0 : root.progress; indeterminate: root.progress < 0; }
-        if root.log != "": TextEdit { text: root.log; read-only: true; font-size: 12px; height: 140px; }
         HorizontalLayout {
             spacing: 10px;
             alignment: end;
             Button {
                 text: "ダウンロードしてインストール";
                 primary: true;
-                enabled: root.has-info && root.sdk-accepted && (!root.needs-jdk || root.jdk-accepted) && !root.running && !root.done;
+                enabled: root.has-info && (!root.needs-sdk || root.sdk-accepted) && (!root.needs-jdk || root.jdk-accepted) && (!root.needs-vc || root.vc-accepted) && !root.running && !root.done;
                 clicked => { root.begin(); }
             }
             Button { text: "閉じる"; enabled: !root.running; clicked => { root.dismiss(); } }
