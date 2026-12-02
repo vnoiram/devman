@@ -29,7 +29,9 @@ pub fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
         let mut fonts = FontDefinitions::default();
         fonts.font_data.insert("cjk".into(), std::sync::Arc::new(FontData::from_owned(bytes)));
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("cjk".into());
+            // Put it first so Latin text uses the same face (egui's default Latin font is thin
+            // and looks mismatched next to Japanese glyphs).
+            fonts.families.entry(family).or_default().insert(0, "cjk".into());
         }
         ctx.set_fonts(fonts);
         return Some(path.to_string());

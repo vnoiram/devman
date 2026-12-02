@@ -205,8 +205,40 @@ impl App {
         let bridge = self.bridge.clone();
         let d = &bridge.diag;
         let problems = d.problems();
-        let title = if problems.is_empty() { "診断: OK".to_string() } else { format!("診断: {} 件の問題", problems.len()) };
-        egui::CollapsingHeader::new(title).default_open(!problems.is_empty()).show(ui, |ui| {
+        let java_missing = self.java_missing;
+        let need_setup = !d.sdk_exists || d.tool(devman_core::sdk::Tool::SdkManager).is_none() || java_missing;
+
+        if need_setup {
+            let mut missing = Vec::new();
+            if !d.sdk_exists {
+                missing.push("Android SDK");
+            }
+            if d.sdk_exists && d.tool(devman_core::sdk::Tool::SdkManager).is_none() {
+                missing.push("Command-line Tools");
+            }
+            if java_missing {
+                missing.push("Java (JDK)");
+            }
+            egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong("セットアップが必要です");
+                        ui.colored_label(warn_color(ui), format!("見つからないもの: {}", missing.join("、")));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("ダウンロードしてセットアップ…").clicked() {
+                            self.setup = SetupState { open: true, loading: true, ..Default::default() };
+                            self.send(ctx, Cmd::FetchSetupInfo { need_jdk: java_missing });
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        let title = if problems.is_empty() && !java_missing { "診断の詳細: 問題なし".to_string() } else { "診断の詳細".to_string() };
+        egui::CollapsingHeader::new(title).default_open(false).show(ui, |ui| {
             match &d.sdk {
                 Some(s) => ui.label(format!("SDK: {}", s.path.display())),
                 None => ui.label("SDK: 未検出"),
@@ -224,14 +256,8 @@ impl App {
             for p in &problems {
                 ui.colored_label(warn_color(ui), p);
             }
-            let java_missing = self.java_missing;
             if java_missing {
                 ui.colored_label(warn_color(ui), "Java が見つかりません（AVD 作成・イメージ導入に必要）");
-            }
-            let need_setup = !d.sdk_exists || d.tool(devman_core::sdk::Tool::SdkManager).is_none() || java_missing;
-            if need_setup && ui.button("SDK / JDK をダウンロードしてセットアップ…").clicked() {
-                self.setup = SetupState { open: true, loading: true, ..Default::default() };
-                self.send(ctx, Cmd::FetchSetupInfo { need_jdk: java_missing });
             }
         });
     }
@@ -457,19 +483,22 @@ impl eframe::App for App {
 impl App {
     fn frame(&mut self, ctx: &egui::Context) {
         self.drain(ctx);
-        egui::TopBottomPanel::top("top").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12))).show(ctx, |ui| {
+        egui::TopBottomPanel::top("top").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 14))).show(ctx, |ui| {
             self.diagnostics_ui(ui, ctx);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Virtual, "Virtual");
-                ui.selectable_value(&mut self.tab, Tab::Physical, "Physical");
-                ui.selectable_value(&mut self.tab, Tab::Images, "System Images");
-                ui.selectable_value(&mut self.tab, Tab::Pair, "Wi-Fi");
+                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.spacing_mut().button_padding = egui::vec2(16.0, 8.0);
+                for (tab, label) in [(Tab::Virtual, "Virtual"), (Tab::Physical, "Physical"), (Tab::Images, "System Images"), (Tab::Pair, "Wi-Fi")] {
+                    ui.selectable_value(&mut self.tab, tab, egui::RichText::new(label).size(16.0));
+                }
             });
+            ui.add_space(2.0);
         });
-        egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 8))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 10))).show(ctx, |ui| {
             ui.label(&self.status);
         });
-        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16))).show(ctx, |ui| match self.tab {
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 14))).show(ctx, |ui| match self.tab {
             Tab::Virtual => self.virtual_tab(ui, ctx),
             Tab::Physical => self.physical_tab(ui, ctx),
             Tab::Images => self.images_tab(ui, ctx),
