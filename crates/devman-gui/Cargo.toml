@@ -12,3 +12,8 @@ path = "src/main.rs"
 [dependencies]
 devman-core = { path = "../devman-core" }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wgpu", "x11", "wayland"] }
+
+# eframe's wgpu feature enables no native backend on Windows; add DirectX 12
+# (works with the WARP software adapter, e.g. in Windows Sandbox).
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
