@@ -20,18 +20,17 @@ impl Env {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let bundled_sdk = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|p| p.join("sdk")));
+        let bundled_sdk = data_dir(local_app_data.as_deref(), home.as_deref(), std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).as_deref())
+            .map(|d| d.join("sdk"));
         Self { vars, home, local_app_data, bundled_sdk }
     }
 
-    /// `<folder of the devman executable>/sdk` — where the in-app installer puts the SDK.
+    /// `<data dir>/sdk` — where the in-app installer puts the SDK.
     pub fn bundled_sdk_dir(&self) -> Option<&Path> {
         self.bundled_sdk.as_deref()
     }
 
-    /// `<folder of the devman executable>/jdk` — where the in-app installer puts the JDK.
+    /// `<data dir>/jdk` — where the in-app installer puts the JDK.
     pub fn bundled_jdk_dir(&self) -> Option<PathBuf> {
         self.bundled_sdk.as_ref().and_then(|p| p.parent()).map(|p| p.join("jdk"))
     }
@@ -55,6 +54,18 @@ impl Env {
     }
 }
 
+/// Per-user data directory for devman (downloaded SDK/JDK):
+/// Windows `%LOCALAPPDATA%\devman`, otherwise `$XDG_DATA_HOME/devman` or `~/.local/share/devman`.
+pub fn data_dir(local_app_data: Option<&Path>, home: Option<&Path>, xdg_data_home: Option<&Path>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        local_app_data.map(|d| d.join("devman"))
+    } else {
+        xdg_data_home
+            .map(|d| d.join("devman"))
+            .or_else(|| home.map(|h| h.join(".local").join("share").join("devman")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SdkSource {
     Argument,
@@ -71,7 +82,7 @@ pub struct SdkLocation {
 }
 
 /// Resolution order: explicit arg → ANDROID_HOME → ANDROID_SDK_ROOT →
-/// `<exe dir>/sdk` (if present) → OS default.
+/// `<data dir>/sdk` (if present) → OS default.
 pub fn resolve_sdk(arg: Option<&Path>, env: &Env, windows: bool) -> Option<SdkLocation> {
     if let Some(p) = arg {
         return Some(SdkLocation { path: p.to_path_buf(), source: SdkSource::Argument });
@@ -246,6 +257,17 @@ mod tests {
         let env = Env::for_test(&[], Some("/h"), None).with_bundled_sdk(dir.join("missing"));
         assert_eq!(resolve_sdk(None, &env, false).unwrap().source, SdkSource::Default);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn data_dir_per_platform() {
+        let d = data_dir(Some(Path::new("C:/L")), Some(Path::new("/h")), None).unwrap();
+        if cfg!(windows) {
+            assert_eq!(d, PathBuf::from("C:/L/devman"));
+        } else {
+            assert_eq!(d, PathBuf::from("/h/.local/share/devman"));
+            assert_eq!(data_dir(None, Some(Path::new("/h")), Some(Path::new("/x"))).unwrap(), PathBuf::from("/x/devman"));
+        }
     }
 
     #[test]

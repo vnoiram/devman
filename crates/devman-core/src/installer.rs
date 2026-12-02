@@ -319,7 +319,7 @@ fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Install the JDK into `jdk_dir` (e.g. `<exe dir>/jdk`), replacing any previous copy.
+/// Install the JDK into `jdk_dir` (e.g. `<data dir>/jdk`), replacing any previous copy.
 pub fn install_jdk(
     http: &dyn Downloader,
     pkg: &JdkPackage,

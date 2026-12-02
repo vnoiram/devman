@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
     let diag = Diagnostics::detect(sdk_arg.as_deref(), &env);
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let runner = Arc::new(SystemRunner::default());
-    // Use a JDK installed next to the executable, if any.
+    // Use a JDK installed by devman in the user data dir, if any.
     runner.set_java_home(env.bundled_jdk_dir().and_then(|d| devman_core::installer::local_java_home(&d)));
     let bridge = Arc::new(SdkBridge::new(diag, log_dir(home), runner.clone()));
 

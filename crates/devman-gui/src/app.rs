@@ -391,7 +391,7 @@ impl App {
         let mb = |n: u64| n as f64 / 1_048_576.0;
         egui::Window::new("SDK セットアップ").open(&mut open).default_size([640.0, 480.0]).show(ctx, |ui| {
             let dest = self.sdk_install_dir().map(|p| p.display().to_string()).unwrap_or_default();
-            ui.label(format!("インストール先: {dest}（devman の実行フォルダ内）"));
+            ui.label(format!("インストール先: {dest}（devman のユーザーデータフォルダ）"));
             if self.setup.loading {
                 ui.spinner();
                 ui.label("ライセンス情報を取得中…");
@@ -402,7 +402,7 @@ impl App {
             if let Some((m, jdk)) = &self.setup.info {
                 ui.label(format!("Android SDK Command-line Tools（約 {:.0} MB）、platform-tools、emulator を導入します。", mb(m.cmdline_tools.size)));
                 if let Some(j) = jdk {
-                    ui.label(format!("加えて JDK（約 {:.0} MB）を実行フォルダ内の jdk に導入します。", mb(j.size)));
+                    ui.label(format!("加えて JDK（約 {:.0} MB）をデータフォルダ内の jdk に導入します。", mb(j.size)));
                     ui.label(installer::JDK_NOTICE);
                 }
                 ui.label("Android Software Development Kit License Agreement:");

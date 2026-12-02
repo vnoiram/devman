@@ -14,6 +14,13 @@ Android SDK の CLI ツール（`emulator` / `adb` / `avdmanager` / `sdkmanager`
 - スナップショット一覧・削除、エミュレータのログ表示
 - Wi-Fi ペアリング（`adb pair` / `adb connect`）
 
+## SDK / JDK のセットアップ
+SDK や Java が見つからない場合、アプリ内からライセンスを表示・同意のうえダウンロードできます。
+インストール先はユーザーデータフォルダ（Windows: `%LOCALAPPDATA%\devman`、Linux: `~/.local/share/devman`）で、管理者権限は不要です。
+
+## インストーラー（Windows）
+`installer/devman.iss`（Inno Setup）で、ユーザー単位（`%LOCALAPPDATA%\Programs\devman`）のインストーラーを作成できます。CI で成果物として生成されます。
+
 ## 使い方
 ```
 cargo run -p devman-gui --release -- [--sdk /path/to/Sdk]
