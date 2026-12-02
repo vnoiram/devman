@@ -1,0 +1,12 @@
+# Build output
+/target/
+
+# AI-facing design notes (not tracked)
+/ai-design/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
