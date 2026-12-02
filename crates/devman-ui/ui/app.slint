@@ -100,6 +100,7 @@ export component MainWindow inherits Window {
     in-out property <bool> diag-open: false;
 
     callback open-setup();
+    callback open-resetup();
     callback create-device();
     callback refresh();
     callback filter-changed(int);
@@ -149,6 +150,8 @@ export component MainWindow inherits Window {
                 color: Palette.foreground.with-alpha(0.7);
                 TouchArea { clicked => { root.diag-open = !root.diag-open; } }
             }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "セットアップ / 再セットアップ…"; clicked => { root.open-resetup(); } }
         }
         if root.diag-open: Text {
             text: root.diag-text;

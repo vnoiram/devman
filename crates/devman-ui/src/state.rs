@@ -208,6 +208,9 @@ pub fn sync_diagnostics(ui: &MainWindow, st: &State) {
     } else if d.tool(devman_core::sdk::Tool::SdkManager).is_none() {
         missing.push("Command-line Tools");
     }
+    for t in d.tools.iter().filter(|t| t.path.is_none() && t.tool != devman_core::sdk::Tool::SdkManager) {
+        missing.push(t.tool.name());
+    }
     if st.java_missing {
         missing.push("Java (JDK)");
     }
@@ -435,7 +438,15 @@ pub fn wire(ui: &MainWindow, st: &Shared) {
         let (weak, st) = (ui.as_weak(), st.clone());
         move || {
             if let Some(ui) = weak.upgrade() {
-                open_setup(&ui, &st);
+                open_setup(&ui, &st, false);
+            }
+        }
+    });
+    ui.on_open_resetup({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                open_setup(&ui, &st, true);
             }
         }
     });
@@ -778,11 +789,11 @@ fn needs_sdk(st: &State) -> bool {
     !d.sdk_exists || d.tools.iter().any(|t| t.path.is_none())
 }
 
-fn open_setup(_ui: &MainWindow, st: &Shared) {
+fn open_setup(_ui: &MainWindow, st: &Shared, force: bool) {
     let win = SetupDialog::new().expect("dialog");
     let (need_sdk, need_jdk, need_vc) = {
         let s = st.borrow();
-        (needs_sdk(&s), s.java_missing, s.vc_missing)
+        (force || needs_sdk(&s), force || s.java_missing, force && cfg!(windows) || s.vc_missing)
     };
     win.set_destination(ss(st.borrow().sdk_install_dir().and_then(|p| p.parent().map(|p| p.display().to_string())).unwrap_or_default()));
     win.set_loading(true);
