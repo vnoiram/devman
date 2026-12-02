@@ -20,6 +20,8 @@ enum Tab {
 }
 
 mod virtual_ui;
+mod win;
+use win::Win;
 use virtual_ui::{err_color, warn_color, EditState, WizardState};
 
 fn java_missing_for(env: &Env) -> bool {
@@ -295,7 +297,7 @@ impl App {
         let mut open = true;
         let mut start = false;
         let mb = |n: u64| n as f64 / 1_048_576.0;
-        egui::Window::new("SDK セットアップ").open(&mut open).default_size([640.0, 480.0]).show(ctx, |ui| {
+        Win::new("SDK セットアップ").open(&mut open).default_size([680.0, 560.0]).show(ctx, |ui| {
             let dest = self.sdk_install_dir().map(|p| p.display().to_string()).unwrap_or_default();
             ui.label(format!("インストール先: {dest}（devman のユーザーデータフォルダ）"));
             if self.setup.loading {
@@ -359,7 +361,7 @@ impl App {
         let mut dup_done = false;
         let mut dup_cmd = None;
         if let Some((src, dst)) = &mut self.dup {
-            egui::Window::new("AVD を複製").collapsible(false).show(ctx, |ui| {
+            dup_done |= Win::new("AVD を複製").default_size([380.0, 150.0]).show(ctx, |ui| {
                 ui.label(format!("複製元: {src}"));
                 ui.text_edit_singleline(dst);
                 ui.horizontal(|ui| {
@@ -382,7 +384,7 @@ impl App {
 
         // Delete confirm
         if let Some(name) = self.confirm_delete.clone() {
-            egui::Window::new("削除の確認").collapsible(false).show(ctx, |ui| {
+            let del_closed = Win::new("削除の確認").default_size([380.0, 130.0]).show(ctx, |ui| {
                 ui.label(format!("{name} を削除します。元に戻せません。"));
                 ui.horizontal(|ui| {
                     if ui.button("削除").clicked() {
@@ -394,12 +396,15 @@ impl App {
                     }
                 });
             });
+            if del_closed {
+                self.confirm_delete = None;
+            }
         }
 
         // Snapshots
         let mut close_snap = false;
         if let Some((name, list)) = self.snapshots.clone() {
-            egui::Window::new(format!("スナップショット: {name}")).collapsible(false).show(ctx, |ui| {
+            close_snap |= Win::new(format!("スナップショット: {name}")).default_size([460.0, 300.0]).show(ctx, |ui| {
                 if list.is_empty() {
                     ui.label("スナップショットはありません。");
                 }
@@ -427,7 +432,7 @@ impl App {
         if let Some(name) = self.log_view.clone() {
             let mut open = true;
             let path = self.bridge.log_path(&name);
-            egui::Window::new(format!("ログ: {name}")).open(&mut open).default_size([640.0, 360.0]).show(ctx, |ui| {
+            Win::new(format!("ログ: {name}")).open(&mut open).default_size([700.0, 420.0]).show(ctx, |ui| {
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "（ログがありません。devman から起動すると記録されます）".into());
                 let tail: Vec<&str> = text.lines().rev().take(300).collect();
                 egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
@@ -452,7 +457,7 @@ impl eframe::App for App {
 impl App {
     fn frame(&mut self, ctx: &egui::Context) {
         self.drain(ctx);
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        egui::TopBottomPanel::top("top").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12))).show(ctx, |ui| {
             self.diagnostics_ui(ui, ctx);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Virtual, "Virtual");
@@ -461,10 +466,10 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Pair, "Wi-Fi");
             });
         });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 8))).show(ctx, |ui| {
             ui.label(&self.status);
         });
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16))).show(ctx, |ui| match self.tab {
             Tab::Virtual => self.virtual_tab(ui, ctx),
             Tab::Physical => self.physical_tab(ui, ctx),
             Tab::Images => self.images_tab(ui, ctx),

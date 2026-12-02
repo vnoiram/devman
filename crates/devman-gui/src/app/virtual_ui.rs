@@ -2,6 +2,7 @@
 //! details/edit dialogs and the "Create Device" wizard.
 
 use super::*;
+use super::win::Win;
 use devman_core::{api_label, format_size, CommandRunner, FormFactor};
 
 /// Editable `config.ini` fields: (key, label, choices — empty means free text).
@@ -346,8 +347,9 @@ impl App {
         // Edit
         let mut close_edit = false;
         let mut save: Option<Cmd> = None;
+        let mut edit_closed = false;
         if let Some(e) = &mut self.edit {
-            egui::Window::new(format!("Edit: {}", e.name)).collapsible(false).show(ctx, |ui| {
+            edit_closed = Win::new(format!("Edit: {}", e.name)).default_size([440.0, 460.0]).show(ctx, |ui| {
                 field_grid(ui, "edit", &mut e.fields);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -364,7 +366,7 @@ impl App {
         if let Some(c) = save {
             self.send(ctx, c);
         }
-        if close_edit {
+        if close_edit || edit_closed {
             self.edit = None;
         }
 
@@ -374,7 +376,7 @@ impl App {
             match self.virtuals.iter().find(|v| v.avd.name == name) {
                 Some(v) => {
                     let a = v.avd.clone();
-                    egui::Window::new(format!("Details: {}", a.display_name)).open(&mut open).default_size([520.0, 420.0]).show(ctx, |ui| {
+                    Win::new(format!("Details: {}", a.display_name)).open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
                         egui::Grid::new("details_summary").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                             let mut row = |k: &str, v: String| {
                                 ui.label(k);
@@ -426,7 +428,7 @@ impl App {
         let mut close = false;
         let titles = ["1. Select Hardware", "2. System Image", "3. Verify Configuration"];
         let w = &mut self.wizard;
-        egui::Window::new("Create Device").collapsible(false).default_size([720.0, 520.0]).show(ctx, |ui| {
+        let wiz_closed = Win::new("Create Device").default_size([760.0, 600.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (i, t) in titles.iter().enumerate() {
                     if i == w.step {
@@ -582,6 +584,9 @@ impl App {
                 }
             });
         });
+        if wiz_closed {
+            close = true;
+        }
         if let Some(p) = install {
             self.progress.clear();
             self.send(ctx, Cmd::InstallImage(p));

@@ -116,6 +116,15 @@ fn run(args: &Args, renderer: eframe::Renderer) -> eframe::Result {
             // Slightly larger text is easier to read, especially CJK glyphs at 100% scaling.
             // Ctrl +/- adjusts it at runtime.
             cc.egui_ctx.set_zoom_factor(zoom);
+            cc.egui_ctx.style_mut(|s| {
+                // Roomier layout: easier to click and read.
+                s.spacing.item_spacing = eframe::egui::vec2(10.0, 9.0);
+                s.spacing.button_padding = eframe::egui::vec2(14.0, 7.0);
+                s.spacing.interact_size.y = 30.0;
+                s.spacing.window_margin = eframe::egui::Margin::same(16);
+                s.spacing.menu_margin = eframe::egui::Margin::same(10);
+                s.spacing.indent = 22.0;
+            });
             Ok(Box::new(app::App::new(bridge, runner, env)))
         }),)
 }
