@@ -51,6 +51,20 @@ fn fields_from(config: &BTreeMap<String, String>) -> Vec<EditField> {
         .collect()
 }
 
+/// Initial values offered in the wizard's Advanced Settings.
+const WIZARD_DEFAULTS: &[(&str, &str)] = &[
+    ("hw.ramSize", "2048"),
+    ("vm.heapSize", "256"),
+    ("disk.dataPartition.size", "6G"),
+    ("sdcard.size", "512M"),
+    ("hw.gpu.mode", "auto"),
+    ("hw.camera.front", "emulated"),
+    ("hw.camera.back", "emulated"),
+    ("hw.initialOrientation", "portrait"),
+    ("hw.keyboard", "yes"),
+    ("showDeviceFrame", "yes"),
+];
+
 fn fields_model(fields: &[EditField]) -> ModelRc<FieldRow> {
     model(
         fields
@@ -955,7 +969,7 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
                         w.name = format!("{base}_API_{api}");
                     }
                     if w.fields.is_empty() {
-                        w.fields = fields_from(&BTreeMap::new());
+                        w.fields = fields_from(&WIZARD_DEFAULTS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
                         w.fields_pushed = false;
                     }
                 }
@@ -969,9 +983,12 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
             let mut s = st.borrow_mut();
             let defs = s.defs.clone();
             if let Some(w) = s.wizard.take() {
+                let image = w.image.clone().unwrap_or_default();
+                let install_image = !s.images.iter().any(|i| i.package == image && i.installed);
                 s.send(Cmd::CreateAvd {
                     name: w.name.trim().to_string(),
-                    image: w.image.clone().unwrap_or_default(),
+                    image,
+                    install_image,
                     device: w.device.and_then(|i| defs.get(i)).map(|d| d.id.clone()).unwrap_or_default(),
                     extra: fields_to_map(&w.fields),
                 });

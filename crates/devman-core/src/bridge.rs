@@ -115,7 +115,7 @@ pub fn runnable_abis(host_abi: &str) -> &'static [&'static str] {
 /// only, standard tags, limited to the newest few API levels. Falls back to
 /// progressively looser criteria so the tab is never needlessly empty.
 pub fn recommended_images(images: &[SystemImage], form: crate::avd::FormFactor, host_abi: &str) -> Vec<usize> {
-    const KEEP_APIS: usize = 4;
+    const KEEP_APIS: usize = 8;
     let standard = |t: &str| matches!(t, "google_apis" | "google_apis_playstore" | "android-tv" | "google-tv" | "android-wear" | "android-automotive" | "android-desktop" | "default");
     let abis = runnable_abis(host_abi);
     let attempts: [&dyn Fn(&SystemImage) -> bool; 3] = [
@@ -498,7 +498,7 @@ mod tests {
         ];
         let r = recommended_images(&imgs, crate::avd::FormFactor::Phone, "x86_64");
         let apis: Vec<&str> = r.iter().map(|&i| imgs[i].api.as_str()).collect();
-        assert_eq!(apis, ["35", "34", "33", "32"]);
+        assert_eq!(apis, ["35", "34", "33", "32", "31"]);
         assert!(r.iter().all(|&i| imgs[i].abi == "x86_64"), "32-bit duplicate dropped");
         // Only unusual tags available: falls back instead of showing nothing.
         let odd = vec![mk("34", "google_apis_ps16k", "x86_64")];

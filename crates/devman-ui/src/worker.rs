@@ -21,7 +21,7 @@ pub enum Cmd {
     UpdateConfig(String, BTreeMap<String, String>),
     Snapshots(String),
     DeleteSnapshot(String, String),
-    CreateAvd { name: String, image: String, device: String, extra: BTreeMap<String, String> },
+    CreateAvd { name: String, image: String, install_image: bool, device: String, extra: BTreeMap<String, String> },
     Disconnect(String),
     DeviceProps(String),
     LoadWizardData,
@@ -86,7 +86,16 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     send(Event::Snapshots(n, v));
                 }
             }
-            Cmd::CreateAvd { name, image, device, extra } => match bridge.create_avd(&name, &image, &device) {
+            Cmd::CreateAvd { name, image, install_image, device, extra } => {
+                // Only the selected image is downloaded, and only when missing.
+                if install_image {
+                    send(Event::Status(format!("{image} をダウンロード中…")));
+                    if let Err(e) = bridge.install_image(&image, &mut |l| send(Event::Progress(l.to_string()))) {
+                        send(Event::Error(format!("システムイメージの取得に失敗: {e}")));
+                        return;
+                    }
+                }
+                match bridge.create_avd(&name, &image, &device) {
                 Ok(_) => {
                     // avdmanager normalizes the name; settings are applied on top.
                     let r = if extra.is_empty() { Ok(()) } else { bridge.update_avd_config(&name, &extra) };
@@ -96,7 +105,8 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     }
                 }
                 Err(e) => send(Event::Error(e.to_string())),
-            },
+                }
+            }
             Cmd::Disconnect(s) => match bridge.disconnect(&s) {
                 Ok(m) => send(Event::Status(m)),
                 Err(e) => send(Event::Error(e.to_string())),

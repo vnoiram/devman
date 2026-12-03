@@ -698,6 +698,7 @@ export component WizardDialog inherits Window {
     in property <[DefRow]> defs;
     in property <string> defs-note;
     in property <int> image-tab: 0;
+    in-out property <bool> adv-open: false;
     in property <[ImageRow]> images;
     in property <string> images-note;
     in property <string> progress-text;
@@ -769,7 +770,7 @@ export component WizardDialog inherits Window {
                         Text { text: d.name; horizontal-stretch: 1; vertical-alignment: center; font-weight: d.selected ? 700 : 400; overflow: elide; }
                         Text { text: d.oem; width: 200px; vertical-alignment: center; }
                     }
-                    ta := TouchArea { clicked => { root.select-def(i); } }
+                    ta := TouchArea { clicked => { root.select-def(i); } double-clicked => { root.select-def(i); root.next(); } }
                 }
             }
         }
@@ -800,7 +801,7 @@ export component WizardDialog inherits Window {
                 for im[i] in root.images: Rectangle {
                     height: 44px;
                     border-radius: 6px;
-                    background: im.selected ? Palette.accent-background.with-alpha(0.25) : (ta2.has-hover && im.installed ? Style.card : transparent);
+                    background: im.selected ? Palette.accent-background.with-alpha(0.25) : (ta2.has-hover ? Style.card : transparent);
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
@@ -811,12 +812,15 @@ export component WizardDialog inherits Window {
                         Text { text: im.target; width: 180px; vertical-alignment: center; overflow: elide; }
                         Rectangle { width: 120px; }
                     }
-                    ta2 := TouchArea { enabled: im.installed; clicked => { root.select-image(i); } }
-                    if !im.installed: Button {
+                    ta2 := TouchArea { clicked => { root.select-image(i); } double-clicked => { root.select-image(i); root.next(); } }
+                    if !im.installed: Text {
                         x: parent.width - self.width - 12px;
                         y: (parent.height - self.height) / 2;
-                        text: "⬇ Download";
-                        clicked => { root.download-image(im.package); }
+                        width: 120px;
+                        text: "未ダウンロード";
+                        color: Palette.foreground.with-alpha(0.6);
+                        font-size: 12px;
+                        horizontal-alignment: right;
                     }
                 }
             }
@@ -843,11 +847,16 @@ export component WizardDialog inherits Window {
             }
             Text { text: "AVD 名に使える文字: 英数字 . _ -"; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
             Rectangle { height: 1px; background: Style.line; }
-            Text { text: "Advanced Settings"; font-weight: 700; }
-            ScrollView {
+            Text {
+                text: (root.adv-open ? "▼ " : "▶ ") + "Advanced Settings（初期値入り）";
+                font-weight: 700;
+                TouchArea { clicked => { root.adv-open = !root.adv-open; } }
+            }
+            if root.adv-open: ScrollView {
                 vertical-stretch: 1;
                 FieldEditor { fields: root.fields; edited(i, v) => { root.field-edited(i, v); } }
             }
+            if !root.adv-open: Rectangle { vertical-stretch: 1; }
         }
 
         Rectangle { height: 1px; background: Style.line; }
