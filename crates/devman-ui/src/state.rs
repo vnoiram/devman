@@ -827,7 +827,14 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             match res {
                 Ok(()) => {
                     let root = s.sdk_install_dir();
-                    let diag = Diagnostics::detect(root.as_deref(), &s.env);
+                    let mut diag = Diagnostics::detect(root.as_deref(), &s.env);
+                    // A fresh install has no AVD folder yet; create it (as Android
+                    // Studio does) instead of reporting it as a problem.
+                    if let Some(h) = diag.avd_home.clone().filter(|_| !diag.avd_home_exists) {
+                        if std::fs::create_dir_all(&h).is_ok() {
+                            diag = Diagnostics::detect(root.as_deref(), &s.env);
+                        }
+                    }
                     s.bridge = Arc::new(s.bridge.rebuild(diag));
                     s.java_missing = java_missing_for(&s.env);
                     s.vc_missing = installer::needs_vcredist();
@@ -846,6 +853,7 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
                         eprintln!("setup: {line}");
                     }
                     if let Some(sc) = &mut s.setup {
+                        sc.win.set_result(ss(report.join("\n")));
                         sc.log.extend(report);
                         sc.win.set_log(ss(sc.log.join("\n")));
                         sc.win.set_running(false);
@@ -1912,6 +1920,51 @@ mod tests {
             !sc.win.get_sdk_accepted(),
             "SDK license must be accepted explicitly"
         );
+        let win = sc.win.clone_strong();
+        drop(s);
+
+        // The outcome is shown in the fixed area, not only at the end of the log.
+        handle_event(
+            &ui,
+            &st,
+            Event::SetupLog("platform-tools をインストール中…".into()),
+        );
+        handle_event(&ui, &st, Event::SetupDone(Err("boom".into())));
+        assert_eq!(win.get_error(), "boom");
+        assert!(!win.get_done());
+        win.set_error("".into());
+        handle_event(&ui, &st, Event::SetupDone(Ok(())));
+        assert!(win.get_done() && !win.get_running());
+        assert!(win.get_result().starts_with("セットアップが完了しました。"));
+        assert!(win.get_log().ends_with(win.get_result().as_str()));
+    }
+
+    #[test]
+    fn setup_creates_missing_avd_home() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = std::env::temp_dir().join(format!("devman-avdhome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let avd_home = dir.join("avd");
+        let env = Env::for_test(
+            &[("ANDROID_AVD_HOME", avd_home.to_str().unwrap())],
+            None,
+            None,
+        )
+        .with_bundled_sdk(dir.join("sdk"));
+        let diag = Diagnostics::detect_for(Some(&dir), &env, false);
+        assert!(!diag.avd_home_exists);
+        let runner = Arc::new(SystemRunner::default());
+        let bridge = Arc::new(SdkBridge::new(diag, dir.join("logs"), runner.clone()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ui = MainWindow::new().unwrap();
+        let st = Rc::new(RefCell::new(State::new(bridge, runner, env, tx)));
+        wire(&ui, &st);
+        open_setup(&ui, &st, false);
+        handle_event(&ui, &st, Event::SetupDone(Ok(())));
+        assert!(avd_home.is_dir());
+        let result = st.borrow().setup.as_ref().unwrap().win.get_result();
+        assert!(!result.contains("AVD ホーム"), "{result}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -2074,6 +2127,19 @@ mod snapshot {
         );
         let wins = WINDOWS.with(|l| l.borrow().clone());
         save(&dir, "setup", wins.last().unwrap(), 760, 700);
+        let setup_win = wins.last().unwrap().clone();
+        for i in 1..=40 {
+            handle_event(
+                &ui,
+                &st,
+                Event::SetupLog(format!("ダウンロード中: package-{i}.zip  100%")),
+            );
+        }
+        save(&dir, "setup-running", &setup_win, 760, 700);
+        handle_event(&ui, &st, Event::SetupDone(Ok(())));
+        // Let the button colour transition finish.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        save(&dir, "setup-done", &setup_win, 760, 700);
 
         ui.invoke_open_settings();
         handle_event(&ui, &st, Event::SdkUsage(3 << 30));

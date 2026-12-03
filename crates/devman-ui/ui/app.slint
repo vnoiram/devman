@@ -716,6 +716,8 @@ export component SetupDialog inherits Window {
     in property <bool> has-info;
     in property <string> license;
     in property <string> error;
+    // Shown in a fixed area above the buttons once setup has finished.
+    in property <string> result;
     in property <string> log;
     in property <float> progress: -1;
     in property <string> progress-label;
@@ -732,6 +734,17 @@ export component SetupDialog inherits Window {
     in-out property <bool> vc-accepted;
     callback begin();
     callback dismiss();
+    function scroll-to-end() {
+        logview.content-y = min(0px, logview.visible-height - logview.content-height);
+        body.content-y = min(0px, body.visible-height - body.content-height);
+    }
+    // Follow new output: scroll the log and the page to the end.
+    changed log => { root.scroll-to-end(); }
+    changed done => { root.scroll-to-end(); }
+    changed error => { root.scroll-to-end(); }
+    // For tests: how far the log and the page are scrolled.
+    out property <length> log-scroll: logview.content-y;
+    out property <length> body-scroll: body.content-y;
 
     VerticalLayout {
         padding: Style.pad;
@@ -739,14 +752,15 @@ export component SetupDialog inherits Window {
         Text { text: "セットアップ"; font-size: 18px; font-weight: 700; }
         Text { text: "インストール先: " + root.destination; wrap: word-wrap; color: Palette.foreground.with-alpha(0.7); }
         if root.loading: Text { text: "ライセンス情報を取得中…"; }
-        if root.error != "": Text { text: "エラー: " + root.error; color: Style.err; wrap: word-wrap; }
         Text {
             text: "各コンポーネントのライセンスに個別に同意してください。";
             color: Palette.foreground.with-alpha(0.7);
             wrap: word-wrap;
         }
-        ScrollView {
+        body := ScrollView {
             vertical-stretch: 1;
+            changed content-height => { root.scroll-to-end(); }
+            changed visible-height => { root.scroll-to-end(); }
             VerticalLayout {
                 spacing: Style.gap;
                 alignment: start;
@@ -783,7 +797,42 @@ export component SetupDialog inherits Window {
                         enabled: !root.running && !root.done;
                     }
                 }
-                if root.log != "": TextEdit { text: root.log; read-only: true; font-size: 12px; height: 150px; }
+                Rectangle {
+                    visible: root.log != "";
+                    height: root.log != "" ? 150px : 0px;
+                    border-width: 1px;
+                    border-color: Style.line;
+                    border-radius: 4px;
+                    logview := ScrollView {
+                        // Stay at the newest line when the text grows or the box shrinks.
+                        changed content-height => { root.scroll-to-end(); }
+                        changed visible-height => { root.scroll-to-end(); }
+                        VerticalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            Text {
+                                text: root.log;
+                                wrap: word-wrap;
+                                font-size: 12px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.done || root.error != "": Rectangle {
+            background: root.error != "" ? Style.err.with-alpha(0.12) : Style.ok.with-alpha(0.12);
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: root.error != "" ? Style.err : Style.ok;
+            HorizontalLayout {
+                padding: 12px;
+                Text {
+                    text: root.error != "" ? "✕ セットアップに失敗しました\n" + root.error : "✓ " + root.result;
+                    wrap: word-wrap;
+                    font-weight: 700;
+                    color: root.error != "" ? Style.err : Palette.foreground;
+                }
             }
         }
         if root.running: Text { text: root.progress-label; overflow: elide; }
@@ -797,7 +846,7 @@ export component SetupDialog inherits Window {
                 enabled: root.has-info && (!root.needs-sdk || root.sdk-accepted) && (!root.needs-jdk || root.jdk-accepted) && (!root.needs-vc || root.vc-accepted) && !root.running && !root.done;
                 clicked => { root.begin(); }
             }
-            Button { text: "閉じる"; enabled: !root.running; clicked => { root.dismiss(); } }
+            Button { text: "閉じる"; primary: root.done; enabled: !root.running; clicked => { root.dismiss(); } }
         }
     }
 }
