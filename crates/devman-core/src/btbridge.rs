@@ -211,6 +211,21 @@ impl BumbleEnv {
     /// Bluetooth HCI dongles libusb can open (`bumble-usb-probe --hci-only`).
     pub fn dongles(&self, runner: &dyn CommandRunner) -> io::Result<Vec<Dongle>> {
         let out = runner.run(&self.tool("bumble-usb-probe"), &["--hci-only".into()])?;
+        if !out.success() {
+            // A Python traceback: its last line names the libusb error.
+            let last = out
+                .stderr
+                .lines()
+                .chain(out.stdout.lines())
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string();
+            return Err(io::Error::other(format!(
+                "USB デバイスを列挙できませんでした（{}）。ドングルのドライバーが WinUSB になっているか確認してください",
+                if last.is_empty() { format!("終了コード {}", out.status) } else { last }
+            )));
+        }
         Ok(parse_usb_probe(&out.stdout))
     }
 }
@@ -774,5 +789,38 @@ mod tests {
             .is_err());
         std::fs::remove_dir_all(d).unwrap();
         std::fs::remove_dir_all(empty).unwrap();
+    }
+
+    struct FakeProbe(Output);
+
+    impl CommandRunner for FakeProbe {
+        fn run_with_input(&self, _: &Path, _: &[String], _: &str) -> io::Result<Output> {
+            Ok(self.0.clone())
+        }
+        fn run_streaming(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &mut dyn FnMut(&str),
+        ) -> io::Result<i32> {
+            Ok(0)
+        }
+        fn spawn_detached(&self, _: &Path, _: &[String], _: Option<&Path>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn usb_probe_failure_is_an_error() {
+        let env = BumbleEnv::new(Path::new("/nonexistent-data"));
+        let failed = FakeProbe(Output {
+            status: 1,
+            stdout: String::new(),
+            stderr: "Traceback (most recent call last):\n  File \"x\", line 1\nusb1.USBErrorOther: LIBUSB_ERROR_OTHER [-99]\n".into(),
+        });
+        let e = env.dongles(&failed).unwrap_err().to_string();
+        assert!(e.contains("LIBUSB_ERROR_OTHER"), "{e}");
+        let none = FakeProbe(Output::default());
+        assert!(env.dongles(&none).unwrap().is_empty());
     }
 }
