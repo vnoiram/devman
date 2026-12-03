@@ -6,12 +6,22 @@ use std::path::Path;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Write the tool log (`devman.log`). Off unless the user turns it on.
     pub log_enabled: bool,
     /// Upper bound for the SDK and AVD folders together in GiB; 0 = unlimited.
     pub disk_limit_gib: u64,
+    /// `qemu-system-*` folder chosen by the user (empty = search).
+    pub qemu_path: String,
+    /// `scrcpy` executable chosen by the user (empty = search).
+    pub scrcpy_path: String,
+    /// WSL distribution for the container backend (empty = default).
+    pub container_distro: String,
+    /// Backend chosen last in the Create Device wizard (`avd`, `qemu`, `container`).
+    pub last_backend: String,
+    /// USB index of the Bluetooth dongle offered by default.
+    pub bt_usb_index: Option<u32>,
 }
 
 impl Default for Settings {
@@ -19,6 +29,11 @@ impl Default for Settings {
         Self {
             log_enabled: false,
             disk_limit_gib: 60,
+            qemu_path: String::new(),
+            scrcpy_path: String::new(),
+            container_distro: String::new(),
+            last_backend: String::new(),
+            bt_usb_index: None,
         }
     }
 }
@@ -31,11 +46,19 @@ impl Settings {
         (self.disk_limit_gib > 0).then(|| self.disk_limit_gib.saturating_mul(GIB))
     }
 
-    /// Parse; unknown or malformed fields fall back to their defaults.
+    /// Parse; missing (older files), unknown or malformed fields fall back to
+    /// their defaults.
     pub fn from_json(text: &str) -> Self {
         let d = Self::default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
             return d;
+        };
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.contains(['\n', '\r', '\0']))
+                .map(str::to_string)
+                .unwrap_or_default()
         };
         Self {
             log_enabled: v
@@ -46,15 +69,28 @@ impl Settings {
                 .get("disk_limit_gib")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(d.disk_limit_gib),
+            qemu_path: text("qemu_path"),
+            scrcpy_path: text("scrcpy_path"),
+            container_distro: text("container_distro"),
+            last_backend: text("last_backend"),
+            bt_usb_index: v
+                .get("bt_usb_index")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u32::try_from(n).ok()),
         }
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::json!({
+        serde_json::to_string_pretty(&serde_json::json!({
             "log_enabled": self.log_enabled,
             "disk_limit_gib": self.disk_limit_gib,
-        })
-        .to_string()
+            "qemu_path": self.qemu_path,
+            "scrcpy_path": self.scrcpy_path,
+            "container_distro": self.container_distro,
+            "last_backend": self.last_backend,
+            "bt_usb_index": self.bt_usb_index,
+        }))
+        .unwrap_or_default()
     }
 
     /// Defaults when the file is missing or unreadable.
@@ -310,6 +346,7 @@ mod tests {
         let s = Settings {
             log_enabled: true,
             disk_limit_gib: 0,
+            ..Settings::default()
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(s.disk_limit_bytes(), None);
@@ -324,6 +361,26 @@ mod tests {
         assert_eq!(Settings::load(&path), d);
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
+    }
+
+    #[test]
+    fn old_settings_keep_values_through_new_fields() {
+        // A file written before the backend settings existed.
+        let old = r#"{"log_enabled":true,"disk_limit_gib":0}"#;
+        let mut s = Settings::from_json(old);
+        assert!(s.log_enabled && s.disk_limit_gib == 0);
+        assert_eq!(s.last_backend, "");
+        s.last_backend = "container".into();
+        s.scrcpy_path = "/opt/scrcpy/scrcpy".into();
+        s.bt_usb_index = Some(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(Settings::FILE_NAME);
+        s.save(&path).unwrap();
+        let back = Settings::load(&path);
+        assert!(back.log_enabled && back.disk_limit_gib == 0);
+        assert_eq!(back, s);
+        // Control characters are not taken from the file.
+        assert_eq!(Settings::from_json(r#"{"qemu_path":"a\nb"}"#).qemu_path, "");
     }
 
     #[test]

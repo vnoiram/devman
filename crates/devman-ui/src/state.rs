@@ -545,7 +545,7 @@ pub fn wire(ui: &MainWindow, st: &Shared) {
             let opts = LaunchOptions {
                 cold_boot: mode == 1,
                 wipe_data: mode == 2,
-                snapshot: None,
+                ..Default::default()
             };
             st.borrow().send(Cmd::Launch(name.to_string(), opts));
         }
@@ -1222,11 +1222,12 @@ fn open_settings(st: &Shared) {
                 ));
                 return;
             };
+            let mut s = st.borrow_mut();
             let new = Settings {
                 log_enabled: w.get_log_enabled(),
                 disk_limit_gib: limit,
+                ..s.settings.clone()
             };
-            let mut s = st.borrow_mut();
             if let Some(path) = &s.settings_path {
                 if let Err(e) = new.save(path) {
                     w.set_error(ss(format!("設定を保存できません: {e}")));
@@ -1757,10 +1758,10 @@ mod tests {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        VirtualDevice {
-            avd: Avd::from_parts(name, std::env::temp_dir(), &BTreeMap::new(), cfg),
-            running_serial: None,
-        }
+        VirtualDevice::new(
+            Avd::from_parts(name, std::env::temp_dir(), &BTreeMap::new(), cfg),
+            None,
+        )
     }
 
     #[test]
@@ -2085,14 +2086,8 @@ mod snapshot {
             &st,
             Event::Refreshed {
                 virtuals: vec![
-                    VirtualDevice {
-                        avd: a,
-                        running_serial: Some("emulator-5554".into()),
-                    },
-                    VirtualDevice {
-                        avd: b,
-                        running_serial: None,
-                    },
+                    VirtualDevice::new(a, Some("emulator-5554".into())),
+                    VirtualDevice::new(b, None),
                 ],
                 physical: vec![],
                 adb_error: None,

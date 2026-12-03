@@ -71,9 +71,10 @@ fn main() -> Result<(), slint::PlatformError> {
     let (tx, rx) = channel();
     let st = Rc::new(RefCell::new(state::State::new(bridge, runner, env, tx)));
     // Tool log (every SDK tool invocation) only when turned on in the settings.
+    let log_on = settings.log_enabled || log_forced;
     st.borrow_mut()
         .configure(settings, settings_path, log_file.clone(), log_forced);
-    if settings.log_enabled || log_forced {
+    if log_on {
         eprintln!("log: {}", log_file.display());
     }
     state::wire(&ui, &st);

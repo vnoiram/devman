@@ -187,6 +187,24 @@ pub fn api_from_target(s: &str) -> Option<String> {
 }
 
 impl Avd {
+    /// `image.sysdir.1` (relative to the SDK root).
+    pub fn sysdir(&self) -> Option<&str> {
+        self.config
+            .get("image.sysdir.1")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// ARM app support estimated from the image (no running device needed).
+    pub fn arm_estimate(&self) -> crate::backend::ArmSupport {
+        match (&self.abi, &self.api) {
+            (Some(abi), Some(api)) => {
+                crate::armcompat::arm_support_for(abi, self.tag.as_deref().unwrap_or(""), api)
+            }
+            _ => crate::backend::ArmSupport::Unknown,
+        }
+    }
+
     pub fn from_parts(
         name: &str,
         dir: PathBuf,
@@ -362,6 +380,12 @@ impl AvdHome {
                 updates.insert("AvdId".to_string(), dst.to_string());
                 updates.insert("avd.ini.displayname".to_string(), dst.replace('_', " "));
                 update_ini_file(&cfg_path, &updates)?;
+            }
+            // The copy must not grab the original's Bluetooth dongle.
+            if new_dir.join(crate::profile::FILE_NAME).is_file() {
+                let mut p = crate::profile::Profile::load(&new_dir);
+                p.reset_for_copy();
+                p.save(&new_dir)?;
             }
             let outer = format!(
                 "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{dst}.avd\ntarget={}\n",
@@ -574,7 +598,16 @@ mod tests {
         assert_eq!(a.config["hw.gpu.mode"], "auto");
 
         assert_eq!(home.snapshots("Pixel_7").unwrap(), vec!["snap1"]);
+        let mut prof = crate::profile::Profile::default();
+        prof.bluetooth.enabled = true;
+        prof.save(&h.join("Pixel_7.avd")).unwrap();
         let d = home.duplicate("Pixel_7", "Copy_1").unwrap();
+        assert!(!crate::profile::Profile::load(&d.dir).bluetooth.enabled);
+        assert!(
+            crate::profile::Profile::load(&h.join("Pixel_7.avd"))
+                .bluetooth
+                .enabled
+        );
         assert_eq!(d.config["AvdId"], "Copy_1");
         assert!(home.snapshots("Copy_1").unwrap().is_empty());
         assert!(!d.dir.join("hardware-qemu.ini").exists());

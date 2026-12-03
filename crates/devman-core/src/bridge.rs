@@ -4,7 +4,11 @@
 //! swapped (e.g. a gRPC based one) without touching the UI.
 
 use crate::adb::{parse_adb_devices, parse_avd_name, AdbDevice};
+use crate::armcompat::{ArmProbe, DeviceSpec};
 use crate::avd::{Avd, AvdHome};
+use crate::backend::ArmSupport;
+use crate::hostcheck::AccelStatus;
+use crate::profile::{ArmVerified, Profile};
 use crate::runner::{CommandRunner, Output};
 use crate::sdk::{Diagnostics, Tool};
 use std::collections::BTreeMap;
@@ -17,12 +21,18 @@ fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+/// Emulator start options. Extra arguments are only ever generated from
+/// these typed fields (never free text).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub cold_boot: bool,
     pub wipe_data: bool,
     /// Boot from a named snapshot.
     pub snapshot: Option<String>,
+    /// Let the guest use the host microphone (`-allow-host-audio`).
+    pub host_audio: bool,
+    /// Bluetooth bridge port on 127.0.0.1 (`-packet-streamer-endpoint`).
+    pub bt_endpoint: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +40,19 @@ pub struct VirtualDevice {
     pub avd: Avd,
     /// `emulator-XXXX` serial when running.
     pub running_serial: Option<String>,
+    /// Whether arm64 apps run on it (checked result if recorded, else estimated).
+    pub arm: ArmSupport,
+}
+
+impl VirtualDevice {
+    pub fn new(avd: Avd, running_serial: Option<String>) -> Self {
+        let arm = avd.arm_estimate();
+        Self {
+            avd,
+            running_serial,
+            arm,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +77,10 @@ pub struct DeviceProps {
     pub model: String,
     pub release: String,
     pub sdk: String,
+    /// `ro.product.cpu.abilist`
+    pub abilist: String,
+    /// `ro.dalvik.vm.native.bridge` (`0` when none)
+    pub native_bridge: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +244,26 @@ pub trait DeviceBridge {
     fn device_props(&self, serial: &str) -> io::Result<DeviceProps>;
     /// Path of the log file written for the last launch of `avd_name`.
     fn log_path(&self, avd_name: &str) -> PathBuf;
+}
+
+/// Operations on a running Android guest (any backend reachable through adb).
+pub trait GuestOps {
+    /// Wait until `sys.boot_completed` is 1. `Ok(false)` on timeout.
+    fn wait_boot(&self, serial: &str, timeout: std::time::Duration) -> io::Result<bool>;
+    /// ABI list, native bridge and whether its library exists.
+    fn arm_probe(&self, serial: &str) -> io::Result<ArmProbe>;
+    /// ABIs, API level, density and language for choosing split APKs.
+    fn device_spec(&self, serial: &str) -> io::Result<DeviceSpec>;
+    /// `adb install -r` (one file) or `adb install-multiple -r` (splits).
+    fn install_apks(&self, serial: &str, files: &[PathBuf]) -> io::Result<String>;
+    /// Copy a file to `/sdcard/Download/`.
+    fn push_download(&self, serial: &str, local: &Path) -> io::Result<String>;
+    /// Emulator only: set the GPS position.
+    fn geo_fix(&self, serial: &str, latitude: f64, longitude: f64) -> io::Result<()>;
+    /// Emulator only: point gravity so the guest sees the given orientation.
+    fn set_orientation(&self, serial: &str, landscape: bool) -> io::Result<()>;
+    /// Emulator only: deliver an SMS from `from`.
+    fn send_sms(&self, serial: &str, from: &str, text: &str) -> io::Result<()>;
 }
 
 pub trait ImageCatalog {
@@ -424,9 +471,11 @@ impl DeviceBridge for SdkBridge {
                     .iter()
                     .find(|(_, n)| *n == avd.name)
                     .map(|(s, _)| s.clone());
+                let arm = self.avd_arm_support(&avd);
                 VirtualDevice {
                     avd,
                     running_serial,
+                    arm,
                 }
             })
             .collect())
@@ -473,6 +522,8 @@ impl DeviceBridge for SdkBridge {
             model: get("ro.product.model"),
             release: get("ro.build.version.release"),
             sdk: get("ro.build.version.sdk"),
+            abilist: get("ro.product.cpu.abilist"),
+            native_bridge: get("ro.dalvik.vm.native.bridge"),
         })
     }
 
@@ -543,6 +594,246 @@ impl SdkBridge {
             )));
         }
         Ok(parse_sdkmanager_images(&all))
+    }
+}
+
+impl SdkBridge {
+    fn sdk_root(&self) -> Option<&Path> {
+        self.diag.sdk.as_ref().map(|s| s.path.as_path())
+    }
+
+    /// ARM support of an AVD: the recorded check while it still matches the
+    /// image, otherwise the estimate from the image.
+    pub fn avd_arm_support(&self, avd: &Avd) -> ArmSupport {
+        if let (Some(sysdir), Some(root)) = (avd.sysdir(), self.sdk_root()) {
+            let rev = crate::profile::image_revision(root, sysdir);
+            if let Some(v) = Profile::load(&avd.dir).arm_valid_for(sysdir, rev.as_deref()) {
+                return ArmSupport::Translated {
+                    bridge: v.bridge.clone(),
+                };
+            }
+        }
+        avd.arm_estimate()
+    }
+
+    /// Remember a successful ARM check (or forget it when the check failed).
+    pub fn record_arm(&self, name: &str, support: &ArmSupport) -> io::Result<()> {
+        let avd = self.avd_home.load(name)?;
+        let mut p = Profile::load(&avd.dir);
+        p.arm_verified = match (support, avd.sysdir()) {
+            (ArmSupport::Translated { bridge }, Some(sysdir)) => Some(ArmVerified {
+                sysdir: sysdir.to_string(),
+                pkg_revision: self
+                    .sdk_root()
+                    .and_then(|r| crate::profile::image_revision(r, sysdir)),
+                bridge: bridge.clone(),
+                at: crate::profile::now(),
+            }),
+            _ => None,
+        };
+        p.save(&avd.dir)
+    }
+
+    pub fn load_profile(&self, name: &str) -> io::Result<Profile> {
+        Ok(Profile::load(&self.avd_home.load(name)?.dir))
+    }
+
+    pub fn save_profile(&self, name: &str, profile: &Profile) -> io::Result<()> {
+        profile.save(&self.avd_home.load(name)?.dir)
+    }
+
+    /// Emulator version (`Pkg.Revision` of `emulator/source.properties`).
+    pub fn emulator_version(&self) -> Option<String> {
+        let text =
+            std::fs::read_to_string(self.sdk_root()?.join("emulator").join("source.properties"))
+                .ok()?;
+        crate::ini::parse_ini(&text).get("Pkg.Revision").cloned()
+    }
+
+    /// `emulator -accel-check`.
+    pub fn accel_check(&self) -> io::Result<AccelStatus> {
+        let out = self.cmdline(Tool::Emulator, &["-accel-check"])?;
+        Ok(crate::hostcheck::parse_accel_check(
+            &format!("{}\n{}", out.stdout, out.stderr),
+            out.status,
+        ))
+    }
+
+    /// Host webcams the emulator can use (`webcam0`, ...).
+    pub fn webcams(&self) -> io::Result<Vec<String>> {
+        let out = self.cmdline(Tool::Emulator, &["-webcam-list"])?;
+        Ok(parse_webcam_list(&format!(
+            "{}\n{}",
+            out.stdout, out.stderr
+        )))
+    }
+
+    fn adb_s(&self, serial: &str, args: &[&str]) -> io::Result<Output> {
+        let mut a = vec!["-s", serial];
+        a.extend_from_slice(args);
+        self.adb(&a)
+    }
+
+    fn getprop(&self, serial: &str, key: &str) -> io::Result<String> {
+        let out = Self::check(self.adb_s(serial, &["shell", "getprop", key])?, "getprop")?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    fn emu(&self, serial: &str, args: &[&str], what: &str) -> io::Result<()> {
+        if !serial.starts_with("emulator-") {
+            return Err(err(format!("{what} はエミュレーターでのみ使えます")));
+        }
+        let mut a = vec!["emu"];
+        a.extend_from_slice(args);
+        let out = Self::check(self.adb_s(serial, &a)?, what)?;
+        // The console answers "KO: ..." on failure with exit status 0.
+        match out.stdout.lines().find(|l| l.starts_with("KO")) {
+            Some(ko) => Err(err(format!("{what} 失敗: {ko}"))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `emulator -webcam-list`: lines like `List of web cameras connected to the computer:`
+/// followed by ` Camera 'webcam0' is connected to device '...' ...`.
+pub fn parse_webcam_list(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("Camera '")?;
+            let name = rest.split('\'').next()?;
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+                .then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Outcome of `ls <path>` on the device: `Some(true)` present, `Some(false)`
+/// missing, `None` when it could not be determined.
+pub fn parse_ls_result(out: &Output, path: &str) -> Option<bool> {
+    let all = format!("{}\n{}", out.stdout, out.stderr);
+    if all.contains("No such file") {
+        Some(false)
+    } else if out.success() && out.stdout.lines().any(|l| l.trim() == path) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+impl GuestOps for SdkBridge {
+    fn wait_boot(&self, serial: &str, timeout: std::time::Duration) -> io::Result<bool> {
+        let start = std::time::Instant::now();
+        loop {
+            if self
+                .getprop(serial, "sys.boot_completed")
+                .is_ok_and(|v| v == "1")
+            {
+                return Ok(true);
+            }
+            if start.elapsed() >= timeout {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+
+    fn arm_probe(&self, serial: &str) -> io::Result<ArmProbe> {
+        let abilist = self.getprop(serial, "ro.product.cpu.abilist")?;
+        let native_bridge = self.getprop(serial, "ro.dalvik.vm.native.bridge")?;
+        let bridge_exists = if crate::armcompat::valid_bridge_name(&native_bridge) {
+            // Fixed location only; the name was checked to be a plain file name.
+            let path = format!("/system/lib64/{native_bridge}");
+            self.adb_s(serial, &["shell", "ls", &path])
+                .ok()
+                .and_then(|o| parse_ls_result(&o, &path))
+        } else {
+            None
+        };
+        Ok(ArmProbe {
+            abilist,
+            native_bridge,
+            bridge_exists,
+        })
+    }
+
+    fn device_spec(&self, serial: &str) -> io::Result<DeviceSpec> {
+        let get = |k: &str| self.getprop(serial, k).unwrap_or_default();
+        let abilist = self.getprop(serial, "ro.product.cpu.abilist")?;
+        let dpi = Some(get("ro.sf.lcd_density"))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| get("qemu.sf.lcd_density"));
+        let locale = Some(get("persist.sys.locale"))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| get("ro.product.locale"));
+        Ok(DeviceSpec::from_props(
+            &abilist,
+            &get("ro.build.version.sdk"),
+            &dpi,
+            &locale,
+        ))
+    }
+
+    fn install_apks(&self, serial: &str, files: &[PathBuf]) -> io::Result<String> {
+        if files.is_empty() {
+            return Err(err("インストールする APK がありません"));
+        }
+        let mut args: Vec<String> = vec!["-s".into(), serial.into()];
+        args.push(
+            if files.len() == 1 {
+                "install"
+            } else {
+                "install-multiple"
+            }
+            .into(),
+        );
+        args.push("-r".into());
+        args.extend(files.iter().map(|f| f.display().to_string()));
+        let out = self.runner.run(self.tool(Tool::Adb)?, &args)?;
+        // adb install reports some failures ("Failure [...]") with exit status 0.
+        if let Some(f) = out.stdout.lines().find(|l| l.contains("Failure [")) {
+            return Err(err(format!("APK のインストール失敗: {}", f.trim())));
+        }
+        let out = Self::check(out, "APK のインストール")?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    fn push_download(&self, serial: &str, local: &Path) -> io::Result<String> {
+        let name = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.starts_with('-'))
+            .ok_or_else(|| err("ファイル名が不正です"))?;
+        let remote = format!("/sdcard/Download/{name}");
+        let local = local.display().to_string();
+        let out = Self::check(
+            self.adb_s(serial, &["push", &local, &remote])?,
+            "ファイル送信",
+        )?;
+        Ok(out.stdout.trim().to_string())
+    }
+
+    fn geo_fix(&self, serial: &str, latitude: f64, longitude: f64) -> io::Result<()> {
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+            return Err(err("緯度は -90〜90、経度は -180〜180 で指定してください"));
+        }
+        // The console takes longitude first.
+        let (lon, lat) = (format!("{longitude}"), format!("{latitude}"));
+        self.emu(serial, &["geo", "fix", &lon, &lat], "位置情報の設定")
+    }
+
+    fn set_orientation(&self, serial: &str, landscape: bool) -> io::Result<()> {
+        let g = if landscape { "9.8:0:0" } else { "0:9.8:0" };
+        self.emu(serial, &["sensor", "set", "acceleration", g], "向きの設定")
+    }
+
+    fn send_sms(&self, serial: &str, from: &str, text: &str) -> io::Result<()> {
+        if from.is_empty() || !from.chars().all(|c| c.is_ascii_digit() || c == '+') {
+            return Err(err("送信元は電話番号（数字と +）で指定してください"));
+        }
+        if text.is_empty() || text.contains(['\n', '\r']) {
+            return Err(err("本文は 1 行で入力してください"));
+        }
+        self.emu(serial, &["sms", "send", from, text], "SMS 送信")
     }
 }
 
@@ -633,6 +924,14 @@ pub fn build_launch_args(avd_name: &str, opts: &LaunchOptions) -> Vec<String> {
     if let Some(s) = &opts.snapshot {
         args.push("-snapshot".into());
         args.push(s.clone());
+    }
+    if opts.host_audio {
+        args.push("-allow-host-audio".into());
+    }
+    if let Some(port) = opts.bt_endpoint {
+        // Loopback only: the bridge must not be reachable from the network.
+        args.push("-packet-streamer-endpoint".into());
+        args.push(format!("127.0.0.1:{port}"));
     }
     args
 }
@@ -1004,7 +1303,9 @@ mod tests {
             &LaunchOptions {
                 cold_boot: true,
                 wipe_data: true,
-                snapshot: None,
+                host_audio: true,
+                bt_endpoint: Some(6402),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1014,7 +1315,9 @@ mod tests {
             "Successfully paired"
         );
         let calls = m.calls.lock().unwrap().clone();
-        assert!(calls[0].contains("-avd Pixel_7 -no-snapshot-load -wipe-data log=true"));
+        assert!(calls[0].contains(
+            "-avd Pixel_7 -no-snapshot-load -wipe-data -allow-host-audio -packet-streamer-endpoint 127.0.0.1:6402 log=true"
+        ));
         assert!(calls[1].contains("-s emulator-5554 emu kill"));
         assert!(b.launch("../evil", &LaunchOptions::default()).is_err());
         std::fs::remove_dir_all(base).unwrap();
@@ -1054,6 +1357,138 @@ mod tests {
             }
         );
         assert_eq!(d[0].form_factor(), crate::avd::FormFactor::Tv);
+    }
+
+    #[test]
+    fn guest_ops_probe_and_commands() {
+        let m = Arc::new(Mock::default());
+        m.on("getprop ro.product.cpu.abilist", "x86_64,arm64-v8a\n", 0);
+        m.on(
+            "getprop ro.dalvik.vm.native.bridge",
+            "libndk_translation.so\n",
+            0,
+        );
+        m.on(
+            "shell ls /system/lib64/libndk_translation.so",
+            "/system/lib64/libndk_translation.so\n",
+            0,
+        );
+        m.on("getprop sys.boot_completed", "1\n", 0);
+        m.on("getprop ro.build.version.sdk", "36\n", 0);
+        m.on("getprop ro.sf.lcd_density", "420\n", 0);
+        m.on("getprop persist.sys.locale", "ja-JP\n", 0);
+        m.on("emu geo fix", "OK\n", 0);
+        m.on("install-multiple", "Success\n", 0);
+        m.on(
+            "install -r",
+            "Failure [INSTALL_FAILED_NO_MATCHING_ABIS]\n",
+            0,
+        );
+        let (b, base) = bridge("guest", m.clone());
+        let s = "emulator-5554";
+        assert!(b.wait_boot(s, std::time::Duration::ZERO).unwrap());
+        let probe = b.arm_probe(s).unwrap();
+        assert_eq!(
+            probe.support(),
+            ArmSupport::Translated {
+                bridge: "libndk_translation.so".into()
+            }
+        );
+        let spec = b.device_spec(s).unwrap();
+        assert_eq!((spec.sdk, spec.dpi), (36, 420));
+        assert_eq!(spec.languages, ["ja"]);
+        b.geo_fix(s, 35.68, 139.76).unwrap();
+        assert!(b.geo_fix(s, 95.0, 0.0).is_err());
+        assert!(
+            b.geo_fix("R5:5555", 1.0, 1.0).is_err(),
+            "emulator console only"
+        );
+        assert!(b.send_sms(s, "x; rm", "hi").is_err());
+        assert!(b.send_sms(s, "+8190", "a\nb").is_err());
+        let files = [PathBuf::from("/t/a.apk"), PathBuf::from("/t/b.apk")];
+        assert_eq!(b.install_apks(s, &files).unwrap(), "Success");
+        // "Failure [...]" with exit status 0 is still a failure.
+        let e = b.install_apks(s, &files[..1]).unwrap_err();
+        assert!(e.to_string().contains("NO_MATCHING_ABIS"));
+        assert!(b.push_download(s, Path::new("/t/-evil")).is_err());
+        let calls = m.calls.lock().unwrap().clone();
+        // Longitude first.
+        assert!(calls
+            .iter()
+            .any(|c| c.ends_with("emu geo fix 139.76 35.68")));
+        assert!(calls
+            .iter()
+            .any(|c| c.contains("-s emulator-5554 install-multiple -r /t/a.apk /t/b.apk")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn missing_bridge_library_is_not_translation() {
+        let m = Arc::new(Mock::default());
+        m.on("getprop ro.product.cpu.abilist", "x86_64,arm64-v8a\n", 0);
+        m.on(
+            "getprop ro.dalvik.vm.native.bridge",
+            "libndk_translation.so\n",
+            0,
+        );
+        m.on(
+            "shell ls",
+            "ls: /system/lib64/libndk_translation.so: No such file or directory\n",
+            1,
+        );
+        let (b, base) = bridge("nobridge", m);
+        assert_eq!(
+            b.arm_probe("emulator-5554").unwrap().support(),
+            ArmSupport::None
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn arm_record_follows_the_image() {
+        let m = Arc::new(Mock::default());
+        let (b, base) = bridge("armrec", m);
+        let sdk = base.join("sdk");
+        let img = sdk.join("system-images/android-36/google_apis_playstore/x86_64");
+        std::fs::create_dir_all(&img).unwrap();
+        std::fs::write(img.join("source.properties"), "Pkg.Revision=7\n").unwrap();
+        std::fs::write(
+            base.join("avd/Pixel_7.avd/config.ini"),
+            "abi.type=x86_64\ntag.id=google_apis_playstore\nimage.sysdir.1=system-images/android-36/google_apis_playstore/x86_64/\n",
+        )
+        .unwrap();
+        let avd = b.avd_home.load("Pixel_7").unwrap();
+        assert_eq!(b.avd_arm_support(&avd), ArmSupport::LikelyTranslated);
+        let t = ArmSupport::Translated {
+            bridge: "libndk_translation.so".into(),
+        };
+        b.record_arm("Pixel_7", &t).unwrap();
+        assert_eq!(b.avd_arm_support(&avd), t);
+        // The image was updated in place: check again.
+        std::fs::write(img.join("source.properties"), "Pkg.Revision=8\n").unwrap();
+        assert_eq!(b.avd_arm_support(&avd), ArmSupport::LikelyTranslated);
+        // A failed check clears the record.
+        b.record_arm("Pixel_7", &ArmSupport::None).unwrap();
+        assert!(b.load_profile("Pixel_7").unwrap().arm_verified.is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn parses_webcams_and_ls() {
+        let out = "List of web cameras connected to the computer:\n Camera 'webcam0' is connected to device 'USB Camera' on channel 0 using pixel format 'YUYV'\n Camera 'webcam1' is connected to device 'x'\n";
+        assert_eq!(parse_webcam_list(out), ["webcam0", "webcam1"]);
+        let ok = Output {
+            status: 0,
+            stdout: "/system/lib64/x.so\n".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(parse_ls_result(&ok, "/system/lib64/x.so"), Some(true));
+        let err = Output {
+            status: 1,
+            stdout: String::new(),
+            stderr: "error: device offline".into(),
+        };
+        assert_eq!(parse_ls_result(&err, "/system/lib64/x.so"), None);
     }
 
     #[test]
