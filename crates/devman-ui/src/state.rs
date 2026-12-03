@@ -816,10 +816,15 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
                 sc.win.set_log(ss(sc.log.join("\n")));
             }
         }
-        Event::DiskUsage(used) => {
+        Event::DiskUsage(sizes) => {
             let s = st.borrow();
             if let Some(w) = &s.settings_win {
-                w.set_usage(ss(usage_text(used, s.settings.disk_limit_bytes())));
+                let used = sizes.iter().map(|(_, n)| n).sum();
+                w.set_usage(ss(format!(
+                    "{}（{}）",
+                    usage_text(used, s.settings.disk_limit_bytes()),
+                    cfg::sizes_text(&sizes)
+                )));
             }
         }
         Event::SetupDone(res) => {
@@ -1776,8 +1781,12 @@ mod tests {
         // Both the SDK and the AVD folder are listed.
         let avd_home = st.borrow().bridge.avd_home.root.display().to_string();
         assert!(w.get_counted_paths().contains(&avd_home));
-        handle_event(&ui, &st, Event::DiskUsage(1 << 30));
-        assert_eq!(w.get_usage(), "1.0 GB / 60.0 GB");
+        handle_event(
+            &ui,
+            &st,
+            Event::DiskUsage(vec![("/x/sdk".into(), 1 << 29), ("/y/avd".into(), 1 << 29)]),
+        );
+        assert_eq!(w.get_usage(), "1.0 GB / 60.0 GB（sdk 0.5 GB、avd 0.5 GB）");
 
         // Invalid input is refused and nothing is written.
         w.set_limit_text("abc".into());
@@ -2147,7 +2156,7 @@ mod snapshot {
         save(&dir, "setup-done", &setup_win, 760, 700);
 
         ui.invoke_open_settings();
-        handle_event(&ui, &st, Event::DiskUsage(3 << 30));
+        handle_event(&ui, &st, Event::DiskUsage(vec![("/x/sdk".into(), 3 << 30)]));
         let wins = WINDOWS.with(|l| l.borrow().clone());
         save(&dir, "settings", wins.last().unwrap(), 560, 680);
     }

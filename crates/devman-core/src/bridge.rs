@@ -277,10 +277,10 @@ impl SdkBridge {
             .collect()
     }
 
-    /// Current size of the counted folders.
-    pub fn disk_usage(&self) -> u64 {
+    /// Current size of each counted folder.
+    pub fn disk_usage(&self) -> Vec<(PathBuf, u64)> {
         let dirs = self.counted_dirs();
-        crate::settings::total_size(&dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+        crate::settings::folder_sizes(&dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>())
     }
 
     /// Fail if adding `extra` bytes would exceed the size limit (with
@@ -964,7 +964,7 @@ mod tests {
     fn size_limit_covers_sdk_and_avds() {
         let m = Arc::new(Mock::default());
         let (b, base) = bridge("limit", m.clone());
-        let used = b.disk_usage();
+        let used: u64 = b.disk_usage().iter().map(|(_, n)| n).sum();
         assert!(used > 0);
         // Unlimited by default.
         b.ensure_room(u64::MAX / 2).unwrap();

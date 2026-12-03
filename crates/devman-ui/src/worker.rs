@@ -85,8 +85,8 @@ pub enum Event {
     },
     SetupLog(String),
     SetupDone(Result<(), String>),
-    /// Current size of the SDK and AVD folders in bytes (settings dialog).
-    DiskUsage(u64),
+    /// Current size of the SDK and AVD folders (settings dialog).
+    DiskUsage(Vec<(PathBuf, u64)>),
     /// Popup state while a system image is downloaded and the AVD created.
     Download {
         job: u64,
@@ -247,14 +247,9 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                         });
                     }
                 };
-                // Refuse up front if the new AVD could not fit at its largest
-                // (data partition + SD card + one RAM snapshot).
-                let avd_bytes = {
-                    let mut cfg = extra.clone();
-                    cfg.entry("hw.ramSize".into())
-                        .or_insert_with(|| "2048".into());
-                    devman_core::settings::estimate_avd_bytes(&cfg)
-                };
+                // Refuse up front if the new AVD (its SD card and configuration)
+                // would not fit.
+                let avd_bytes = devman_core::settings::avd_creation_bytes(&extra);
                 let room = || bridge.ensure_room(avd_bytes);
                 if let Err(e) = room() {
                     dl(DlState::Failed(e.to_string()));

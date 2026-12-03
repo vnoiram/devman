@@ -105,9 +105,44 @@ pub fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / GIB as f64)
 }
 
-/// Combined size of several folders (missing ones count as 0).
+/// Size of each folder (missing ones count as 0). A folder inside another
+/// listed one, or listed twice, is left out so nothing is counted twice.
+pub fn folder_sizes(dirs: &[&Path]) -> Vec<(std::path::PathBuf, u64)> {
+    let canon: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()))
+        .collect();
+    canon
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| {
+            !canon
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != *i && d.starts_with(o) && (d.as_path() != o.as_path() || j < *i))
+        })
+        .map(|(i, d)| (dirs[i].to_path_buf(), dir_size(d)))
+        .collect()
+}
+
+/// Combined size of several folders, see `folder_sizes`.
 pub fn total_size(dirs: &[&Path]) -> u64 {
-    dirs.iter().map(|d| dir_size(d)).sum()
+    folder_sizes(dirs).iter().map(|(_, n)| n).sum()
+}
+
+/// `sdk 1.2 GB、avd 5.3 GB` (folder names with their sizes).
+pub fn sizes_text(sizes: &[(std::path::PathBuf, u64)]) -> String {
+    sizes
+        .iter()
+        .map(|(p, n)| {
+            let name = p
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            format!("{name} {}", gib(*n))
+        })
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 /// `6G`, `512M`, `800MB`, `1024K` → bytes. A bare number is taken in `bare_unit` bytes.
@@ -126,26 +161,25 @@ pub fn parse_size(text: &str, bare_unit: u64) -> Option<u64> {
     n.checked_mul(unit)
 }
 
-/// Most an AVD with this `config.ini` can grow to: the data partition, the
-/// SD card and one RAM snapshot. Missing values use the emulator's defaults.
-pub fn estimate_avd_bytes(config: &std::collections::BTreeMap<String, String>) -> u64 {
-    let get = |k: &str, unit: u64, default: u64| {
-        config
-            .get(k)
-            .and_then(|v| parse_size(v, unit))
-            .unwrap_or(default)
-    };
-    let data = get("disk.dataPartition.size", 1, 6 * GIB);
-    let sdcard = get("sdcard.size", 1024 * 1024, 0);
-    let ram = get("hw.ramSize", 1024 * 1024, 2 * GIB);
-    data.saturating_add(sdcard).saturating_add(ram)
+/// Room a new AVD takes when it is created: the SD card image (written at
+/// full size) plus a little for its configuration. The data partition and
+/// snapshots only grow while the emulator runs, so they are not counted here.
+pub fn avd_creation_bytes(config: &std::collections::BTreeMap<String, String>) -> u64 {
+    const OVERHEAD: u64 = 16 * 1024 * 1024;
+    let sdcard = config
+        .get("sdcard.size")
+        .and_then(|v| parse_size(v, 1024 * 1024))
+        .unwrap_or(0);
+    sdcard.saturating_add(OVERHEAD)
 }
 
 /// Space check for one operation that adds to the SDK / AVD folders.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SizeBudget {
     /// Size of the counted folders when the operation started.
     pub base: u64,
+    /// The same, per folder (for messages).
+    pub parts: String,
     pub limit: u64,
     /// Room kept for what comes after this operation (the AVD to be created
     /// from a system image being downloaded).
@@ -157,8 +191,10 @@ pub struct SizeBudget {
 impl SizeBudget {
     /// Measure the folders now.
     pub fn measure(dirs: &[&Path], limit: u64) -> Self {
+        let sizes = folder_sizes(dirs);
         Self {
-            base: total_size(dirs),
+            base: sizes.iter().map(|(_, n)| n).sum(),
+            parts: sizes_text(&sizes),
             limit,
             reserved: 0,
             download_total: 0,
@@ -194,16 +230,16 @@ impl SizeBudget {
     }
 
     pub fn exceeded(&self, needed: u64) -> io::Error {
+        let now = format!("現在 {}（{}）", gib(self.base), self.parts);
         let detail = if self.reserved > 0 && needed > self.reserved {
             format!(
-                "（現在 {}、追加で最大 {}: ダウンロード {} + 作成する AVD {}）",
-                gib(self.base),
+                "（{now}、追加で {}: ダウンロード {} + 作成する AVD {}）",
                 gib(needed),
                 gib(needed - self.reserved),
                 gib(self.reserved)
             )
         } else {
-            format!("（現在 {}、追加で最大 {}）", gib(self.base), gib(needed))
+            format!("（{now}、追加で {}）", gib(needed))
         };
         io::Error::other(format!(
             "SDK と AVD の合計容量の上限（{}）を超えるため中止しました{detail}。設定で上限を変更するか、不要な AVD やスナップショットを削除してください。",
@@ -221,9 +257,7 @@ impl SizeBudget {
     }
 
     /// Feed one sdkmanager progress line; returns `false` once the announced
-    /// download plus unpacked size no longer fits (the install should be stopped).
-    /// The archive and its unpacked copy are counted together, since both exist
-    /// at the end of unpacking.
+    /// size no longer fits (the install should be stopped).
     pub fn observe(&mut self, line: &str) -> bool {
         if let Some(total) = progress_total(line) {
             if line.trim_start().starts_with("Unzipping") {
@@ -235,10 +269,12 @@ impl SizeBudget {
         self.check(self.needed()).is_ok()
     }
 
-    /// Everything this operation may add, the reserved room included.
+    /// What this operation leaves behind, the reserved room included. The
+    /// downloaded archive is removed after unpacking, so only the larger of
+    /// archive and unpacked size counts.
     pub fn needed(&self) -> u64 {
         self.download_total
-            .saturating_add(self.unzip_total)
+            .max(self.unzip_total)
             .saturating_add(self.reserved)
     }
 }
@@ -315,16 +351,33 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
+        let mb = 1u64 << 20;
         assert_eq!(
-            estimate_avd_bytes(&cfg(&[
+            avd_creation_bytes(&cfg(&[
                 ("disk.dataPartition.size", "6G"),
                 ("sdcard.size", "512M"),
                 ("hw.ramSize", "2048"),
             ])),
-            6 * GIB + (512 << 20) + 2 * GIB
+            512 * mb + 16 * mb
         );
-        // Defaults when unset: 6 GB data, no SD card, 2 GB RAM.
-        assert_eq!(estimate_avd_bytes(&cfg(&[])), 8 * GIB);
+        // No SD card: only the configuration.
+        assert_eq!(avd_creation_bytes(&cfg(&[])), 16 * mb);
+    }
+
+    #[test]
+    fn nested_folders_are_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("avd");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(dir.path().join("a"), [0u8; 10]).unwrap();
+        std::fs::write(inner.join("b"), [0u8; 5]).unwrap();
+        assert_eq!(total_size(&[dir.path(), &inner]), 15);
+        assert_eq!(total_size(&[&inner, dir.path()]), 15);
+        assert_eq!(total_size(&[dir.path(), dir.path()]), 15);
+        assert_eq!(total_size(&[&inner]), 5);
+        let sizes = folder_sizes(&[dir.path(), &inner]);
+        assert_eq!(sizes.len(), 1);
+        assert!(sizes_text(&folder_sizes(&[&inner])).starts_with("avd 0.0 GB"));
     }
 
     #[test]
@@ -354,8 +407,10 @@ mod tests {
         let mut b = SizeBudget::start(&dirs, Some(3 * GIB)).unwrap().unwrap();
         assert_eq!(b.remaining(), 3 * GIB - 150);
         assert!(b.observe("a.zip [#]  1% ( 1.0 MB/ 1.0 GB) ETA: 9s"));
-        assert!(b.observe("Unzipping a... [#]  1% ( 1.0 MB/ 1.5 GB) ETA: -----"));
-        assert!(!b.observe("Unzipping a... [#]  2% ( 2.0 MB/ 2.1 GB) ETA: -----"));
+        // Archive and unpacked copy are not added up.
+        assert!(b.observe("Unzipping a... [#]  1% ( 1.0 MB/ 2.5 GB) ETA: -----"));
+        assert_eq!(b.needed(), (2.5 * GIB as f64) as u64);
+        assert!(!b.observe("Unzipping a... [#]  2% ( 2.0 MB/ 3.1 GB) ETA: -----"));
         assert!(b.check(GIB).is_ok() && b.check(3 * GIB).is_err());
 
         // Room kept for the AVD counts during the download as well.
@@ -364,7 +419,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(r.observe("a.zip [#]  1% ( 1.0 MB/ 1.0 GB) ETA: 9s"));
-        assert!(!r.observe("Unzipping a... [#]  1% ( 1.0 MB/ 1.0 GB) ETA: -----"));
+        assert!(!r.observe("Unzipping a... [#]  1% ( 1.0 MB/ 2.0 GB) ETA: -----"));
         let msg = r.exceeded(r.needed()).to_string();
         assert!(
             msg.contains("ダウンロード 2.0 GB + 作成する AVD 1.0 GB"),

@@ -1192,14 +1192,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, 2);
-        let e = run_sdkmanager_limited(&r, tool, &[&root], &[], Some(2 * gib), 0, &mut |_| {})
-            .unwrap_err();
+        let e =
+            run_sdkmanager_limited(&r, tool, &[&root], &[], Some(gib), 0, &mut |_| {}).unwrap_err();
         assert!(e.to_string().contains("容量の上限"));
         run_sdkmanager_limited(&r, tool, &[&root], &[], None, 0, &mut |_| {}).unwrap();
         // Fits alone, but not together with the AVD that is created afterwards.
-        let e = run_sdkmanager_limited(&r, tool, &[&root], &[], Some(3 * gib), gib, &mut |_| {})
-            .unwrap_err();
-        assert!(e.to_string().contains("作成する AVD 1.0 GB"), "{e}");
+        let e =
+            run_sdkmanager_limited(&r, tool, &[&root], &[], Some(3 * gib), 2 * gib, &mut |_| {})
+                .unwrap_err();
+        assert!(e.to_string().contains("作成する AVD 2.0 GB"), "{e}");
         fs::remove_dir_all(root).unwrap();
     }
 
