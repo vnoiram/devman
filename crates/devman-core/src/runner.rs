@@ -24,6 +24,12 @@ pub trait CommandRunner: Send + Sync {
     }
     /// Like `run`, feeding `input` to the child's stdin (then closing it).
     fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output>;
+    /// Like `run`, with extra environment variables for the child. Runners
+    /// that cannot set them (test doubles) ignore them.
+    fn run_env(&self, program: &Path, args: &[String], env: &[(&str, &str)]) -> io::Result<Output> {
+        let _ = env;
+        self.run(program, args)
+    }
     /// Run to completion, reporting each output line (split on `\n` / `\r`,
     /// stderr merged into stdout) as it arrives. Used for progress display.
     fn run_streaming(
@@ -57,6 +63,16 @@ pub trait CommandRunner: Send + Sync {
     /// `log` (truncated) when given, otherwise is discarded.
     fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>)
         -> io::Result<()>;
+    /// Like `spawn_detached`, returning the child's process id (0 when the
+    /// runner cannot tell, e.g. a test double).
+    fn spawn_detached_pid(
+        &self,
+        program: &Path,
+        args: &[String],
+        log: Option<&Path>,
+    ) -> io::Result<u32> {
+        self.spawn_detached(program, args, log).map(|()| 0)
+    }
 }
 
 /// Runs real processes. `JAVA_HOME` can be pointed at a locally installed
@@ -173,33 +189,11 @@ fn log_progress_line(r: &SystemRunner, line: &str) {
 
 impl CommandRunner for SystemRunner {
     fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output> {
-        use std::io::Write;
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        self.apply_env(&mut cmd);
-        no_window(&mut cmd);
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // Ignore EPIPE: the child may exit without reading its input.
-            let _ = stdin.write_all(input.as_bytes());
-        }
-        let out = child.wait_with_output()?;
-        let result = Output {
-            status: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        };
-        self.log(&format!(
-            "$ {}\n[exit {}]\n--- stdout ---\n{}\n--- stderr ---\n{}\n\n",
-            loggable_command(program, args),
-            result.status,
-            result.stdout.trim_end(),
-            result.stderr.trim_end()
-        ));
-        Ok(result)
+        self.exec(program, args, input, &[])
+    }
+
+    fn run_env(&self, program: &Path, args: &[String], env: &[(&str, &str)]) -> io::Result<Output> {
+        self.exec(program, args, "", env)
     }
 
     fn run_streaming(
@@ -299,6 +293,16 @@ impl CommandRunner for SystemRunner {
         args: &[String],
         log: Option<&Path>,
     ) -> io::Result<()> {
+        self.spawn_detached_pid(program, args, log).map(|_| ())
+    }
+
+    fn spawn_detached_pid(
+        &self,
+        program: &Path,
+        args: &[String],
+        log: Option<&Path>,
+    ) -> io::Result<u32> {
+        self.log(&format!("$ {} &\n\n", loggable_command(program, args)));
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::null());
         self.apply_env(&mut cmd);
@@ -335,7 +339,46 @@ impl CommandRunner for SystemRunner {
             }
         }
         // Dropping the Child does not kill it.
-        cmd.spawn().map(|_| ())
+        cmd.spawn().map(|c| c.id())
+    }
+}
+
+impl SystemRunner {
+    fn exec(
+        &self,
+        program: &Path,
+        args: &[String],
+        input: &str,
+        env: &[(&str, &str)],
+    ) -> io::Result<Output> {
+        use std::io::Write;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.apply_env(&mut cmd);
+        cmd.envs(env.iter().copied());
+        no_window(&mut cmd);
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // Ignore EPIPE: the child may exit without reading its input.
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let out = child.wait_with_output()?;
+        let result = Output {
+            status: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        self.log(&format!(
+            "$ {}\n[exit {}]\n--- stdout ---\n{}\n--- stderr ---\n{}\n\n",
+            loggable_command(program, args),
+            result.status,
+            result.stdout.trim_end(),
+            result.stderr.trim_end()
+        ));
+        Ok(result)
     }
 }
 
