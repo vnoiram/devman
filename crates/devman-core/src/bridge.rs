@@ -101,6 +101,46 @@ impl SystemImage {
     }
 }
 
+/// ABIs the host CPU can run, best first.
+pub fn runnable_abis(host_abi: &str) -> &'static [&'static str] {
+    match host_abi {
+        "x86_64" => &["x86_64", "x86"],
+        "arm64-v8a" => &["arm64-v8a"],
+        _ => &[],
+    }
+}
+
+/// Indices of the images to show on the "Recommended" tab, newest API first:
+/// runnable on the host CPU (see `runnable_abis`; 64-bit preferred) and form factor, stable (numeric) API levels
+/// only, standard tags, limited to the newest few API levels. Falls back to
+/// progressively looser criteria so the tab is never needlessly empty.
+pub fn recommended_images(images: &[SystemImage], form: crate::avd::FormFactor, host_abi: &str) -> Vec<usize> {
+    const KEEP_APIS: usize = 4;
+    let standard = |t: &str| matches!(t, "google_apis" | "google_apis_playstore" | "android-tv" | "google-tv" | "android-wear" | "android-automotive" | "android-desktop" | "default");
+    let abis = runnable_abis(host_abi);
+    let attempts: [&dyn Fn(&SystemImage) -> bool; 3] = [
+        &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.api.parse::<u32>().is_ok() && standard(&i.tag),
+        &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.api.parse::<u32>().is_ok(),
+        &|i| i.suits(form) && i.api.parse::<u32>().is_ok(),
+    ];
+    for pred in attempts {
+        let mut idx: Vec<usize> = (0..images.len()).filter(|&n| pred(&images[n])).collect();
+        if idx.is_empty() {
+            continue;
+        }
+        let rank = |n: usize| abis.iter().position(|a| *a == images[n].abi).unwrap_or(usize::MAX);
+        idx.sort_by_key(|&n| (std::cmp::Reverse(images[n].api_number()), images[n].tag.clone(), rank(n)));
+        // Same API + tag offered in several ABIs: keep the best one.
+        idx.dedup_by(|b, a| images[*a].api == images[*b].api && images[*a].tag == images[*b].tag);
+        let mut apis: Vec<u32> = idx.iter().map(|&n| images[n].api_number()).collect();
+        apis.dedup();
+        apis.truncate(KEEP_APIS);
+        idx.retain(|&n| apis.contains(&images[n].api_number()));
+        return idx;
+    }
+    vec![]
+}
+
 pub trait AvdRepository {
     fn list_avds(&self) -> io::Result<Vec<Avd>>;
     fn delete_avd(&self, name: &str) -> io::Result<()>;
@@ -440,6 +480,29 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].tag, "google_apis");
         assert_eq!(v[1].api, "canary-20261104");
+    }
+
+    #[test]
+    fn recommended_picks_newest_stable_host_images() {
+        let mk = |api: &str, tag: &str, abi: &str| SystemImage { package: format!("system-images;android-{api};{tag};{abi}"), api: api.into(), tag: tag.into(), abi: abi.into(), description: String::new(), installed: false };
+        let imgs = vec![
+            mk("canary-20261104", "google_apis", "x86_64"),
+            mk("35", "google_apis_playstore", "x86_64"),
+            mk("35", "google_apis", "arm64-v8a"),
+            mk("34", "google_apis", "x86_64"),
+            mk("33", "google_apis", "x86_64"),
+            mk("32", "google_apis", "x86_64"),
+            mk("31", "google_apis", "x86_64"),
+            mk("35", "android-tv", "x86"),
+            mk("35", "google_apis_playstore", "x86"),
+        ];
+        let r = recommended_images(&imgs, crate::avd::FormFactor::Phone, "x86_64");
+        let apis: Vec<&str> = r.iter().map(|&i| imgs[i].api.as_str()).collect();
+        assert_eq!(apis, ["35", "34", "33", "32"]);
+        assert!(r.iter().all(|&i| imgs[i].abi == "x86_64"), "32-bit duplicate dropped");
+        // Only unusual tags available: falls back instead of showing nothing.
+        let odd = vec![mk("34", "google_apis_ps16k", "x86_64")];
+        assert_eq!(recommended_images(&odd, crate::avd::FormFactor::Phone, "x86_64"), vec![0]);
     }
 
     #[derive(Default)]

@@ -1032,18 +1032,22 @@ fn wizard_refresh(s: &mut State) {
     w.win.set_defs_note(ss(if !defs_loaded { "デバイス定義を読み込み中…（avdmanager と Java が必要です）" } else if w.visible_defs.is_empty() { "該当するデバイス定義がありません" } else { "" }));
 
     let form = w.device.and_then(|i| defs.get(i)).map(|d| d.form_factor()).unwrap_or(FormFactor::Phone);
-    let mut vis: Vec<usize> = images
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.suits(form))
-        .filter(|(_, i)| match w.image_tab {
-            0 => i.abi == host_abi() && matches!(i.tag.as_str(), "google_apis" | "google_apis_playstore" | "android-tv" | "android-wear"),
-            1 => i.abi.starts_with("x86"),
-            _ => !i.abi.starts_with("x86"),
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-    vis.sort_by_key(|&idx| std::cmp::Reverse(images[idx].api_number()));
+    let mut vis: Vec<usize> = if w.image_tab == 0 {
+        devman_core::bridge::recommended_images(images, form, host_abi())
+    } else {
+        let mut v: Vec<usize> = images
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.suits(form))
+            .filter(|(_, i)| if w.image_tab == 1 { i.abi.starts_with("x86") } else { !i.abi.starts_with("x86") })
+            .map(|(idx, _)| idx)
+            .collect();
+        v.sort_by_key(|&idx| std::cmp::Reverse(images[idx].api_number()));
+        v
+    };
+    if w.image_tab != 0 {
+        vis.dedup();
+    }
     w.visible_images = vis;
     let shown: Vec<&SystemImage> = w.visible_images.iter().map(|&i| &images[i]).collect();
     w.win.set_images(model(image_rows(&shown, w.image.as_deref())));
