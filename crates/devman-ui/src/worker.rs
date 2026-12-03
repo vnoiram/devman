@@ -234,7 +234,9 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 Err(e) => send(Event::Error(e.to_string())),
             },
             Cmd::InstallImage(p) => {
+                let guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let r = bridge.install_image(&p, &mut |l| send(Event::Progress(l.to_string())));
+                drop(guard);
                 ok(r, format!("{p} をインストールしました"));
                 if let Ok(i) = bridge.list_images() {
                     send(Event::Images(i));

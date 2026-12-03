@@ -81,6 +81,18 @@ fn no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
 
+/// Progress-bar updates (`... 42% ... ETA: 3s`) arrive many times per second;
+/// logging each would push useful lines out of the size-limited log.
+fn is_progress_tick(line: &str) -> bool {
+    line.contains("ETA:") && !line.contains("100%")
+}
+
+fn log_progress_line(r: &SystemRunner, line: &str) {
+    if !is_progress_tick(line) {
+        r.log(&format!("  {line}\n"));
+    }
+}
+
 impl CommandRunner for SystemRunner {
     fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output> {
         use std::io::Write;
@@ -144,7 +156,7 @@ impl CommandRunner for SystemRunner {
                 if b == b'\n' || b == b'\r' {
                     if !pending.is_empty() {
                         let line = String::from_utf8_lossy(&pending).trim().to_string();
-                        self.log(&format!("  {line}\n"));
+                        log_progress_line(self, &line);
                         on_line(&line);
                         pending.clear();
                     }
@@ -155,7 +167,7 @@ impl CommandRunner for SystemRunner {
         }
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending).trim().to_string();
-            self.log(&format!("  {line}\n"));
+            log_progress_line(self, &line);
             on_line(&line);
         }
         for h in handles {
@@ -229,5 +241,17 @@ mod log_tests {
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("[exit 3]") && text.contains("out") && text.contains("err") && text.contains("line1"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::is_progress_tick;
+
+    #[test]
+    fn progress_ticks_are_not_logged_except_completion() {
+        assert!(is_progress_tick("x.zip [##.]  42% ( 1 MB/ 2 MB) ETA: 3s"));
+        assert!(!is_progress_tick("x.zip [###] 100% ( 2 MB/ 2 MB) ETA: 0s"));
+        assert!(!is_progress_tick("Warning: something"));
     }
 }
