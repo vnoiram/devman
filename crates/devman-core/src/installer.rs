@@ -1387,6 +1387,29 @@ ManifestType: installer
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// While locked, the installer cannot be changed, removed or renamed (nor
+    /// its folder), but can still be run.
+    #[cfg(windows)]
+    #[test]
+    fn locked_installer_is_immutable_but_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+        let exe = d.path().join("sub").join("whoami.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(sys.join("System32").join("whoami.exe"), &exe).unwrap();
+
+        let lock = open_locked(&exe).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&exe).is_err());
+        assert!(fs::OpenOptions::new().append(true).open(&exe).is_err());
+        assert!(fs::remove_file(&exe).is_err());
+        assert!(fs::rename(&exe, d.path().join("sub").join("x.exe")).is_err());
+        assert!(fs::rename(d.path().join("sub"), d.path().join("moved")).is_err());
+        let out = std::process::Command::new(&exe).output().unwrap();
+        assert!(out.status.success());
+        drop(lock);
+        fs::remove_file(&exe).unwrap();
+    }
+
     #[test]
     fn vcredist_detection_and_install() {
         let d = tmp("vc");
