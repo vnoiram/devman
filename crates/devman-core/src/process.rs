@@ -193,7 +193,17 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        let id = identify(child.id()).unwrap();
+        // Right after spawn the child may not have exec'd yet and still shows
+        // the test binary; wait for the real executable.
+        let mut id = identify(child.id()).unwrap();
+        for _ in 0..200 {
+            if id.exe == "sleep" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            id = identify(child.id()).unwrap();
+        }
+        assert_eq!(id.exe, "sleep");
         assert!(stop(&id).unwrap());
         let status = child.wait().unwrap();
         assert!(!status.success());

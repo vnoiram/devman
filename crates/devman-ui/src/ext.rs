@@ -837,7 +837,7 @@ pub fn spawn(ctx: Ctx, cmd: ExtCmd, tx: Sender<Event>) {
             ExtCmd::BtInstall => {
                 let r = (|| {
                     let python = btbridge::find_python(&*ctx.runner).ok_or_else(|| {
-                        err("Python 3.11 以上が見つかりません（python.org から導入してください）")
+                        err("Python 3.12 以上が見つかりません（python.org から導入してください）")
                     })?;
                     BumbleEnv::new(ctx.data_dir()?).install(&*ctx.runner, &python, &mut |l| {
                         send(Event::BtLog(l.to_string()))

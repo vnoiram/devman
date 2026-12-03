@@ -1,5 +1,5 @@
 # Bumble (Apache-2.0) for the devman Bluetooth bridge, pinned with hashes.
-# Regenerate: uv pip compile --generate-hashes --universal --python-version 3.11 --no-header --no-annotate (input: bumble[android]==0.0.236)
+# Regenerate: uv pip compile --generate-hashes --universal --python-version 3.12 --no-header --no-annotate (input: bumble[android]==0.0.236)
 bumble==0.0.236 \
     --hash=sha256:cea9fbd8b8a9ff78567bc4a97b35d54c72fcf10109476a24518d01394fbbd982 \
     --hash=sha256:e31b0f9fc49112538638040f38bfb19feefd7a5038340fc33f1607372f342052

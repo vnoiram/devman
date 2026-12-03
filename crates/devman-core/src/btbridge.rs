@@ -48,11 +48,12 @@ pub fn version_at_least(v: &str, min: &[u32]) -> bool {
     true
 }
 
-/// `Python 3.12.1` → whether it is 3.11 or newer.
+/// `Python 3.12.1` → whether it is 3.12 or newer (the pinned Bumble
+/// dependencies need 3.12).
 pub fn python_version_ok(out: &str) -> bool {
     let v = out.trim().strip_prefix("Python ").unwrap_or("");
     let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    matches!((it.next(), it.next()), (Some(3), Some(m)) if m >= 11)
+    matches!((it.next(), it.next()), (Some(3), Some(m)) if m >= 12)
 }
 
 /// Candidate Python interpreters, absolute paths only (never the current
@@ -76,7 +77,7 @@ pub fn python_candidates() -> Vec<PathBuf> {
                 .map(|e| e.path().join("python.exe"))
                 .filter(|p| p.is_file())
                 .collect();
-            // Newest first (Python313 before Python311).
+            // Newest first (Python313 before Python312).
             found.sort_by_key(|p| {
                 let ver: u32 = p
                     .parent()
@@ -116,7 +117,7 @@ pub fn python_candidates() -> Vec<PathBuf> {
     v
 }
 
-/// The first Python 3.11+ found.
+/// The first Python 3.12+ found.
 pub fn find_python(runner: &dyn CommandRunner) -> Option<PathBuf> {
     python_candidates().into_iter().find(|p| {
         runner
@@ -588,7 +589,8 @@ mod tests {
         assert!(!version_at_least("33.1.3", &MIN_EMULATOR));
         assert!(!version_at_least("32.9", &MIN_EMULATOR));
         assert!(python_version_ok("Python 3.12.1\n"));
-        assert!(python_version_ok("Python 3.11.0"));
+        assert!(python_version_ok("Python 3.13.0"));
+        assert!(!python_version_ok("Python 3.11.9"));
         assert!(!python_version_ok("Python 3.10.9"));
         assert!(!python_version_ok("Python 2.7.18"));
         assert!(!python_version_ok(""));

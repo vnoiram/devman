@@ -31,7 +31,7 @@ Android SDK の CLI ツール（`emulator` / `adb` / `avdmanager` / `sdkmanager`
   コンテナとボリュームは `devman-` の名前と `devman.managed=1`・`devman.id` ラベルの両方があるものだけを操作します。adb のポートは 127.0.0.1 にだけ公開します。コンテナは `--privileged` で動きます。ARM 実行ファイルの binfmt_misc 登録（WSL2 の VM 全体に影響）は既定で無効です。
 
 ## Bluetooth ブリッジ（実験的）
-専用の USB Bluetooth ドングルのドライバーを WinUSB に切り替え（Zadig、手動）、行のメニューの「Bluetooth…」から Bumble（ハッシュ固定の依存関係で venv に導入）を入れてドングルを割り当てます。エミュレーター 33.1.4.0 以上と Python 3.11 以上が必要です。ブリッジは AVD の起動時に開始し、終了時に止めます。
+専用の USB Bluetooth ドングルのドライバーを WinUSB に切り替え（Zadig、手動）、行のメニューの「Bluetooth…」から Bumble（ハッシュ固定の依存関係で venv に導入）を入れてドングルを割り当てます。エミュレーター 33.1.4.0 以上と Python 3.12 以上が必要です。ブリッジは AVD の起動時に開始し、終了時に止めます。
 
 ## セットアップ（SDK / JDK / Visual C++ ランタイム）
 不足しているコンポーネントは、アプリ内からライセンスを表示し、コンポーネントごとに個別に同意したうえでダウンロード・導入できます。

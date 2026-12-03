@@ -172,6 +172,16 @@ fn check(id: &'static str, ok: bool, required: bool, detail: impl Into<String>) 
 /// Docker side of C4: reachable, local (unix socket), same kernel as the
 /// distribution, local builder. Returns the engine id when all hold.
 fn docker_check(w: &Wsl) -> Result<String, String> {
+    // Podman's docker shim answers most queries but has no engine ID, no
+    // docker context and its own build driver.
+    if let Ok(v) = w.docker(&["--version"]) {
+        if v.stdout.to_ascii_lowercase().contains("podman") {
+            return Err(
+                "docker コマンドが Podman を指しています。Podman は対象外です（Docker Engine を導入してください）"
+                    .into(),
+            );
+        }
+    }
     let ver = w
         .docker(&["version", "--format", "{{.Server.Version}}"])
         .map_err(|e| e.to_string())?;
@@ -470,6 +480,7 @@ mod tests {
         docker_host: &'static str,
         kernel: &'static str,
         driver: &'static str,
+        client: &'static str,
     }
 
     impl CommandRunner for FakeHost {
@@ -494,6 +505,9 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                 });
+            }
+            if a.ends_with("docker --version") {
+                return ok(self.client);
             }
             if a.contains("docker version") {
                 return ok("28.0.1\n");
@@ -531,6 +545,7 @@ mod tests {
             docker_host: "unix:///var/run/docker.sock",
             kernel: "6.6.87.2-microsoft-standard-WSL2",
             driver: "docker",
+            client: "Docker version 28.0.1, build 068a01e\n",
         }
     }
 
@@ -617,6 +632,12 @@ mod tests {
             ..host()
         })
         .is_err());
+        let podman = w(&FakeHost {
+            client: "podman version 6.2.1\n",
+            ..host()
+        })
+        .unwrap_err();
+        assert!(podman.contains("Podman"), "{podman}");
     }
 
     #[test]

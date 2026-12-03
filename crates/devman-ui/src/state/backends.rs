@@ -1481,7 +1481,7 @@ pub(super) fn handle(ui: &MainWindow, st: &Shared, ev: Event) {
                 b.win
                     .set_python(ss(python.map(|p| p.display().to_string()).unwrap_or_else(
                         || {
-                            "見つかりません（Python 3.11 以上を python.org から導入してください）"
+                            "見つかりません（Python 3.12 以上を python.org から導入してください）"
                                 .into()
                         },
                     )));
