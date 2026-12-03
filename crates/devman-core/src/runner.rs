@@ -37,11 +37,32 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemRunner {
     java_home: std::sync::RwLock<Option<std::path::PathBuf>>,
+    log_file: std::sync::RwLock<Option<std::path::PathBuf>>,
 }
 
 impl SystemRunner {
     pub fn set_java_home(&self, dir: Option<std::path::PathBuf>) {
         *self.java_home.write().unwrap() = dir;
+    }
+
+    /// Append every external command (arguments, exit status, full output) to `path`.
+    pub fn set_log_file(&self, path: Option<std::path::PathBuf>) {
+        *self.log_file.write().unwrap() = path;
+    }
+
+    fn log(&self, text: &str) {
+        use std::io::Write;
+        let Some(path) = self.log_file.read().unwrap().clone() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Simple rotation so the log cannot grow without bound.
+        if std::fs::metadata(&path).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(text.as_bytes());
+        }
     }
 
     fn apply_env(&self, cmd: &mut Command) {
@@ -73,11 +94,20 @@ impl CommandRunner for SystemRunner {
             let _ = stdin.write_all(input.as_bytes());
         }
         let out = child.wait_with_output()?;
-        Ok(Output {
+        let result = Output {
             status: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        };
+        self.log(&format!(
+            "$ {} {}\n[exit {}]\n--- stdout ---\n{}\n--- stderr ---\n{}\n\n",
+            program.display(),
+            args.join(" "),
+            result.status,
+            result.stdout.trim_end(),
+            result.stderr.trim_end()
+        ));
+        Ok(result)
     }
 
     fn run_streaming(&self, program: &Path, args: &[String], on_line: &mut dyn FnMut(&str)) -> io::Result<i32> {
@@ -107,12 +137,15 @@ impl CommandRunner for SystemRunner {
             }));
         }
         drop(tx);
+        self.log(&format!("$ {} {}\n", program.display(), args.join(" ")));
         let mut pending = Vec::new();
         for chunk in rx {
             for b in chunk {
                 if b == b'\n' || b == b'\r' {
                     if !pending.is_empty() {
-                        on_line(String::from_utf8_lossy(&pending).trim());
+                        let line = String::from_utf8_lossy(&pending).trim().to_string();
+                        self.log(&format!("  {line}\n"));
+                        on_line(&line);
                         pending.clear();
                     }
                 } else {
@@ -121,12 +154,16 @@ impl CommandRunner for SystemRunner {
             }
         }
         if !pending.is_empty() {
-            on_line(String::from_utf8_lossy(&pending).trim());
+            let line = String::from_utf8_lossy(&pending).trim().to_string();
+            self.log(&format!("  {line}\n"));
+            on_line(&line);
         }
         for h in handles {
             let _ = h.join();
         }
-        Ok(child.wait()?.code().unwrap_or(-1))
+        let code = child.wait()?.code().unwrap_or(-1);
+        self.log(&format!("[exit {code}]\n\n"));
+        Ok(code)
     }
 
     fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()> {
@@ -174,4 +211,23 @@ impl CommandRunner for SystemRunner {
 extern "C" {
     #[link_name = "setsid"]
     fn libc_setsid() -> i32;
+}
+
+#[cfg(all(test, unix))]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_logged_with_full_output() {
+        let dir = std::env::temp_dir().join(format!("devman-runlog-{}", std::process::id()));
+        let log = dir.join("devman.log");
+        let r = SystemRunner::default();
+        r.set_log_file(Some(log.clone()));
+        let out = r.run(Path::new("/bin/sh"), &["-c".into(), "echo out; echo err >&2; exit 3".into()]).unwrap();
+        assert_eq!(out.status, 3);
+        r.run_streaming(Path::new("/bin/sh"), &["-c".into(), "echo line1".into()], &mut |_| {}).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("[exit 3]") && text.contains("out") && text.contains("err") && text.contains("line1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

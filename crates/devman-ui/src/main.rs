@@ -43,7 +43,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let runner = Arc::new(SystemRunner::default());
     // Use a JDK installed by devman in the user data dir, if any.
     runner.set_java_home(env.bundled_jdk_dir().and_then(|d| devman_core::installer::local_java_home(&d)));
-    let bridge = Arc::new(SdkBridge::new(diag, log_dir(home), runner.clone()));
+    let logs = log_dir(home);
+    // Full record of every SDK tool invocation, for troubleshooting.
+    runner.set_log_file(Some(logs.join("devman.log")));
+    eprintln!("log: {}", logs.join("devman.log").display());
+    let bridge = Arc::new(SdkBridge::new(diag, logs, runner.clone()));
 
     let ui = MainWindow::new()?;
     let (tx, rx) = channel();

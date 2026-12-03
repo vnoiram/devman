@@ -213,7 +213,7 @@ impl SdkBridge {
             let tail: Vec<&str> = out.stdout.lines().chain(out.stderr.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
             let from = tail.len().saturating_sub(5);
             let detail = if tail.is_empty() { format!("終了コード {}", out.status) } else { tail[from..].join(" / ") };
-            Err(err(format!("{what} 失敗: {detail}")))
+            Err(err(format!("{what} 失敗: {detail}（詳細は devman.log を参照）")))
         }
     }
 }
