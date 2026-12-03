@@ -76,6 +76,8 @@ cargo test
 ```
 画面のスナップショット（目視確認用）: `SNAP_DIR=/path/to/dir cargo test -p devman-ui snapshot -- --ignored`
 
+ARM 変換の取り出しスクリプト（合成イメージ: ext4 / スパース / erofs / GPT / super）: `sh tools/extract-test/run.sh [docker|podman]`（Debian コンテナ内で実行。SDK のファイルは使いません）
+
 ## ライセンス
 Apache-2.0
 

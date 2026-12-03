@@ -26,6 +26,7 @@ need() {
 }
 need od coreutils
 need dd coreutils
+need truncate coreutils
 
 # Hex bytes of <file> at <offset>, <count> bytes.
 magic_at() { od -An -tx1 -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' \n'; }
@@ -45,18 +46,92 @@ fs_type() {
     echo none
 }
 
-# Candidates: the whole image, then each partition of a partition table.
-cands="$raw"
+# Copy <count> bytes at <offset> of <src> to <offset2> of <dest>.
+copy_range() { # src offset count dest dest_offset
+    dd if="$1" of="$4" bs=4M iflag=skip_bytes,count_bytes oflag=seek_bytes \
+        skip="$2" count="$3" seek="$5" conv=notrunc 2>/dev/null
+}
+u32() { od -An -tu4 -j "$2" -N 4 "$1" | tr -d ' \n'; }
+u64() { od -An -tu8 -j "$2" -N 8 "$1" | tr -d ' \n'; }
+
+# Dynamic partitions (liblp "super"): copy the partition <name> (its linear
+# extents, in order) to <dest>. Only a single block device is supported.
+# Fails (status 1) when the metadata is not understood or <name> is absent.
+lp_unpack() { # super name dest
+    # Primary metadata, slot 0: reserved 4096 + two geometry copies.
+    h=12288
+    [ "$(magic_at "$1" $h 4)" = "30504c41" ] || return 1
+    base=$((h + $(u32 "$1" $((h + 8)))))
+    p_off=$(u32 "$1" $((h + 80))); p_num=$(u32 "$1" $((h + 84))); p_es=$(u32 "$1" $((h + 88)))
+    x_off=$(u32 "$1" $((h + 92))); x_num=$(u32 "$1" $((h + 96))); x_es=$(u32 "$1" $((h + 100)))
+    [ "$p_num" -le 256 ] && [ "$p_es" -ge 52 ] && [ "$x_es" -ge 24 ] || return 1
+    i=0
+    while [ "$i" -lt "$p_num" ]; do
+        e=$((base + p_off + i * p_es))
+        pname=$(dd if="$1" bs=1 skip="$e" count=36 2>/dev/null | tr -d '\000')
+        if [ "$pname" = "$2" ]; then
+            first=$(u32 "$1" $((e + 40)))
+            n=$(u32 "$1" $((e + 44)))
+            [ $((first + n)) -le "$x_num" ] || return 1
+            : > "$3"
+            pos=0
+            j=0
+            while [ "$j" -lt "$n" ]; do
+                x=$((base + x_off + (first + j) * x_es))
+                sectors=$(u64 "$1" "$x")
+                type=$(u32 "$1" $((x + 8)))
+                data=$(u64 "$1" $((x + 12)))
+                source=$(u32 "$1" $((x + 20)))
+                len=$((sectors * 512))
+                case "$type" in
+                    0) [ "$source" = 0 ] || return 1
+                       copy_range "$1" $((data * 512)) "$len" "$3" "$pos" || return 1 ;;
+                    1) truncate -s $((pos + len)) "$3" ;;
+                    *) return 1 ;;
+                esac
+                pos=$((pos + len))
+                j=$((j + 1))
+            done
+            [ -s "$3" ]
+            return
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Candidates: the whole image, then each partition of a partition table;
+# a super image is replaced by its system partition.
+parts="$raw"
 if command -v partx >/dev/null 2>&1; then
     n=0
     for line in $(partx -g -o START,SECTORS "$raw" 2>/dev/null | awk '{print $1":"$2}'); do
         n=$((n + 1))
         start=${line%:*}
         sectors=${line#*:}
-        dd if="$raw" of="$work/p$n.img" bs=512 skip="$start" count="$sectors" 2>/dev/null
-        cands="$cands $work/p$n.img"
+        copy_range "$raw" $((start * 512)) $((sectors * 512)) "$work/p$n.img" 0
+        parts="$parts $work/p$n.img"
     done
 fi
+cands=""
+super_failed=""
+for c in $parts; do
+    if [ "$(fs_type "$c")" = super ]; then
+        k=0
+        got=""
+        for name in system system_a; do
+            k=$((k + 1))
+            if lp_unpack "$c" "$name" "$c.lp$k"; then
+                cands="$cands $c.lp$k"
+                got=1
+                break
+            fi
+        done
+        [ -n "$got" ] || super_failed=1
+    else
+        cands="$cands $c"
+    fi
+done
 
 # Read one file (<path> inside the file system) of <fs image> to <dest>.
 get_file() { # type image path dest
@@ -92,10 +167,6 @@ for c in $cands; do
             rm -rf "$work/erofs"
             fsck.erofs --extract="$work/erofs" "$c" >/dev/null 2>&1 || continue
             ;;
-        super)
-            echo "devman: unsupported image layout: dynamic partitions (super)" >&2
-            exit 4
-            ;;
         *) continue ;;
     esac
     # System-as-root keeps the system files under /system.
@@ -108,11 +179,16 @@ for c in $cands; do
         rm -f "$work/build.prop"
     done
 done
+if [ -z "$found" ] && [ -n "$super_failed" ]; then
+    echo "devman: unsupported image layout: dynamic partitions (super) without a readable system partition" >&2
+    exit 4
+fi
 [ -n "$found" ] || { echo "devman: no native bridge found in the image" >&2; exit 5; }
 set -- $found
 t=$1
 fs=$2
-p=$3
+# Empty for a plain system partition (word splitting drops it).
+p=${3-}
 
 bridge=$(sed -n 's/^ro.dalvik.vm.native.bridge=//p' "$work/build.prop" | head -n 1)
 case "$bridge" in

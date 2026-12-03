@@ -64,7 +64,7 @@ fn script_error(code: i32, tail: &str) -> io::Error {
     let what = match code {
         2 => "引数またはイメージが不正です",
         3 => "WSL 内に必要なツールがありません（e2fsprogs / erofs-utils / android-sdk-libsparse-utils）",
-        4 => "このイメージの形式（super パーティション）には対応していません",
+        4 => "このイメージの super パーティションから system を読み取れませんでした（非対応の形式）",
         5 => "イメージに ARM 変換が見つかりません",
         _ => "ARM 変換の取り出しに失敗しました",
     };
