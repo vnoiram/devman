@@ -7,6 +7,7 @@ pub mod backend;
 pub mod bridge;
 pub mod btbridge;
 pub mod cache;
+pub mod container;
 pub mod hostcheck;
 pub mod ini;
 pub mod installer;

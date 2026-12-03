@@ -66,6 +66,21 @@ pub fn taskkill() -> io::Result<PathBuf> {
         .ok_or_else(|| not_found("taskkill.exe"))
 }
 
+/// `wsl.exe` in System32.
+pub fn wsl() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        win::system_dir()
+            .map(|d| d.join("wsl.exe"))
+            .filter(|p| p.is_file())
+            .ok_or_else(|| not_found("wsl.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(not_found("wsl.exe"))
+    }
+}
+
 /// The program that opens a folder in the desktop's file manager.
 pub fn folder_opener() -> io::Result<PathBuf> {
     #[cfg(windows)]
