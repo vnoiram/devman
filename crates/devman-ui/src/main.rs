@@ -15,6 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn log_dir(home: Option<PathBuf>) -> PathBuf {
+    // Lets a debug launcher (e.g. the sandbox kit) collect logs in a shared folder.
+    if let Some(d) = std::env::var_os("DEVMAN_LOG_DIR") {
+        return PathBuf::from(d);
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
