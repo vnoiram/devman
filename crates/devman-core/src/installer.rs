@@ -256,6 +256,15 @@ fn extract_strip_first(zip_path: &Path, dest: &Path) -> io::Result<()> {
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| err(format!("zip 展開失敗: {e}")))?;
         let rel = entry.enclosed_name().ok_or_else(|| err(format!("不正なパスを含むアーカイブです: {}", entry.name())))?;
+        if rel.components().any(|c| match c {
+            std::path::Component::Normal(part) => {
+                let name = part.to_string_lossy();
+                name.contains([':', '\\']) || name.ends_with(['.', ' '])
+            }
+            _ => true,
+        }) {
+            return Err(err("不正な ZIP パスです"));
+        }
         let mut comps = rel.components();
         comps.next();
         let rel: PathBuf = comps.collect();
@@ -281,6 +290,28 @@ fn extract_strip_first(zip_path: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn replace_install(staging: &Path, dest: &Path, work: tempfile::TempDir) -> io::Result<()> {
+    if !staging.is_dir() {
+        return Err(err("展開したディレクトリがありません"));
+    }
+    let backup = work.path().join("previous");
+    let had_previous = match fs::rename(dest, &backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = fs::rename(staging, dest) {
+        if had_previous {
+            if let Err(restore) = fs::rename(&backup, dest) {
+                let _ = work.keep();
+                return Err(err(format!("更新失敗: {e}; 復元失敗: {restore}; バックアップ: {}", backup.display())));
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub struct SdkInstaller<'a> {
     pub http: &'a dyn Downloader,
     pub runner: &'a dyn CommandRunner,
@@ -295,24 +326,19 @@ impl SdkInstaller<'_> {
 
     /// Download, verify (SHA-1) and extract the command-line tools.
     pub fn install_cmdline_tools(&self, m: &Manifest, on_progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()> {
-        let tmp = self.root.join(".download");
-        fs::create_dir_all(&tmp)?;
-        let zip_path = tmp.join("commandlinetools.zip");
-        let result = (|| {
-            self.http.download(&m.cmdline_tools.url, &zip_path, on_progress)?;
-            let actual = sha1_file(&zip_path)?;
-            if actual != m.cmdline_tools.sha1 {
-                return Err(err(format!("チェックサム不一致（期待 {} / 実際 {actual}）", m.cmdline_tools.sha1)));
-            }
-            let staging = self.root.join("cmdline-tools").join(".latest-staging");
-            let _ = fs::remove_dir_all(&staging);
-            extract_strip_first(&zip_path, &staging)?;
-            let latest = self.root.join("cmdline-tools").join("latest");
-            let _ = fs::remove_dir_all(&latest);
-            fs::rename(&staging, &latest)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        result
+        fs::create_dir_all(&self.root)?;
+        let tmp = tempfile::tempdir_in(&self.root)?;
+        let zip_path = tmp.path().join("commandlinetools.zip");
+        self.http.download(&m.cmdline_tools.url, &zip_path, on_progress)?;
+        let actual = sha1_file(&zip_path)?;
+        if actual != m.cmdline_tools.sha1 {
+            return Err(err(format!("チェックサム不一致（期待 {} / 実際 {actual}）", m.cmdline_tools.sha1)));
+        }
+        let staging = tmp.path().join("staging");
+        extract_strip_first(&zip_path, &staging)?;
+        let latest = self.root.join("cmdline-tools").join("latest");
+        fs::create_dir_all(self.root.join("cmdline-tools"))?;
+        replace_install(&staging, &latest, tmp)
     }
 
     /// Run `sdkmanager --licenses`, answering "y". Call only after the user
@@ -408,6 +434,8 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 
 fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(archive)?));
+    #[cfg(unix)]
+    let mut symlinks = Vec::new();
     for entry in ar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -433,7 +461,28 @@ fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
             fs::hard_link(dest.join(target), &out)?;
             continue;
         }
+        #[cfg(unix)]
+        if entry.header().entry_type().is_symlink() {
+            let target = entry.link_name()?.ok_or_else(|| err("リンク先がありません"))?.into_owned();
+            if target.is_absolute() {
+                return Err(err("絶対パスへのリンクです"));
+            }
+            symlinks.push((out, target));
+            continue;
+        }
+        if !entry.header().entry_type().is_file() && !entry.header().entry_type().is_dir() {
+            return Err(err("未対応の tar エントリ形式です"));
+        }
         entry.unpack(&out)?;
+    }
+    // Resolve links only after extracting ordinary files into the fresh staging tree.
+    #[cfg(unix)]
+    for (out, target) in symlinks {
+        let resolved = out.parent().unwrap().join(&target).canonicalize()?;
+        if !resolved.starts_with(dest.canonicalize()?) {
+            return Err(err("展開先の外へのリンクです"));
+        }
+        std::os::unix::fs::symlink(target, out)?;
     }
     Ok(())
 }
@@ -447,26 +496,20 @@ pub fn install_jdk(
 ) -> io::Result<()> {
     let parent = jdk_dir.parent().ok_or_else(|| err("インストール先が不正です"))?;
     fs::create_dir_all(parent)?;
-    let archive = parent.join(format!(".{}", pkg.name));
-    let staging = parent.join(".jdk-staging");
-    let result = (|| {
-        http.download(&pkg.url, &archive, on_progress)?;
-        let actual = sha256_file(&archive)?;
-        if actual != pkg.sha256 {
-            return Err(err(format!("JDK のチェックサム不一致（期待 {} / 実際 {actual}）", pkg.sha256)));
-        }
-        let _ = fs::remove_dir_all(&staging);
-        if pkg.name.ends_with(".zip") {
-            extract_strip_first(&archive, &staging)?;
-        } else {
-            extract_tar_gz_strip_first(&archive, &staging)?;
-        }
-        let _ = fs::remove_dir_all(jdk_dir);
-        fs::rename(&staging, jdk_dir)
-    })();
-    let _ = fs::remove_file(&archive);
-    let _ = fs::remove_dir_all(&staging);
-    result
+    let tmp = tempfile::tempdir_in(parent)?;
+    let archive = tmp.path().join("archive");
+    let staging = tmp.path().join("staging");
+    http.download(&pkg.url, &archive, on_progress)?;
+    let actual = sha256_file(&archive)?;
+    if actual != pkg.sha256 {
+        return Err(err(format!("JDK のチェックサム不一致（期待 {} / 実際 {actual}）", pkg.sha256)));
+    }
+    if pkg.name.ends_with(".zip") {
+        extract_strip_first(&archive, &staging)?;
+    } else {
+        extract_tar_gz_strip_first(&archive, &staging)?;
+    }
+    replace_install(&staging, jdk_dir, tmp)
 }
 
 /// `<jdk_dir>` if it contains a usable `bin/java`.
@@ -522,7 +565,7 @@ pub fn install_vcredist(
         on_status("署名を検証中…");
         let q = ps_quote(&exe);
         let verify = format!(
-            "$s = Get-AuthenticodeSignature -LiteralPath {q}; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {{ [Console]::Error.WriteLine('署名の検証に失敗しました'); exit 1 }}"
+            "$ErrorActionPreference='Stop'; $s = Get-AuthenticodeSignature -LiteralPath {q}; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Microsoft Corporation') {{ [Console]::Error.WriteLine('署名の検証に失敗しました'); exit 1 }}"
         );
         let out = powershell(runner, &verify)?;
         if !out.success() {
@@ -685,6 +728,11 @@ mod tests {
         m.cmdline_tools.sha1 = "0".repeat(40);
         assert!(inst.install_cmdline_tools(&m, &mut |_, _| {}).is_err());
         assert!(!root.join("cmdline-tools/latest").exists());
+
+        let ambiguous = make_zip(&[("cmdline-tools/../file", b"x")]);
+        let archive = root.join("ambiguous.zip");
+        fs::write(&archive, ambiguous).unwrap();
+        assert!(extract_strip_first(&archive, &root.join("out")).is_err());
 
         let evil = make_zip(&[("cmdline-tools/../../evil.txt", b"x")]);
         let http = MockHttp(evil.clone());

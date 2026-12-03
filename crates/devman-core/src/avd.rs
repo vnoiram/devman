@@ -201,9 +201,9 @@ pub struct AvdHome {
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', '\0'])
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(char::is_control)
+        && !name.contains([':', '/', '\\', '\0'])
 }
 
 impl AvdHome {
@@ -260,9 +260,18 @@ impl AvdHome {
         Ok(Avd::from_parts(name, dir, &outer, cfg))
     }
 
+    fn managed_avd(&self, name: &str) -> io::Result<Avd> {
+        let avd = self.load(name)?;
+        let expected = self.root.canonicalize()?.join(format!("{name}.avd"));
+        if avd.dir.canonicalize()? != expected || avd.dir.join("config.ini").canonicalize()? != expected.join("config.ini") {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "AVD points outside its managed location"));
+        }
+        Ok(avd)
+    }
+
     /// Remove an AVD (ini + data directory).
     pub fn delete(&self, name: &str) -> io::Result<()> {
-        let avd = self.load(name)?;
+        let avd = self.managed_avd(name)?;
         // Only remove a directory that really is an AVD (has config.ini).
         if avd.dir.join("config.ini").is_file() {
             fs::remove_dir_all(&avd.dir)?;
@@ -277,25 +286,36 @@ impl AvdHome {
         if self.ini_path(dst).exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("AVD {dst} already exists")));
         }
-        let avd = self.load(src)?;
+        let avd = self.managed_avd(src)?;
         let new_dir = self.root.join(format!("{dst}.avd"));
-        copy_dir_filtered(&avd.dir, &new_dir)?;
-        let cfg_path = new_dir.join("config.ini");
-        if cfg_path.is_file() {
-            let mut updates = BTreeMap::new();
-            updates.insert("AvdId".to_string(), dst.to_string());
-            updates.insert("avd.ini.displayname".to_string(), dst.replace('_', " "));
-            update_ini_file(&cfg_path, &updates)?;
+        fs::create_dir(&new_dir)?;
+        let build = || -> io::Result<()> {
+            copy_dir_filtered(&avd.dir, &new_dir)?;
+            let cfg_path = new_dir.join("config.ini");
+            if cfg_path.is_file() {
+                let mut updates = BTreeMap::new();
+                updates.insert("AvdId".to_string(), dst.to_string());
+                updates.insert("avd.ini.displayname".to_string(), dst.replace('_', " "));
+                update_ini_file(&cfg_path, &updates)?;
+            }
+            let outer = format!(
+                "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{dst}.avd\ntarget={}\n",
+                new_dir.display(),
+                fs::read_to_string(self.ini_path(src))
+                    .ok()
+                    .and_then(|t| parse_ini(&t).get("target").cloned())
+                    .unwrap_or_default()
+            );
+            use std::io::Write;
+            let mut ini = tempfile::NamedTempFile::new_in(&self.root)?;
+            ini.write_all(outer.as_bytes())?;
+            ini.persist_noclobber(self.ini_path(dst))?;
+            Ok(())
+        };
+        if let Err(e) = build() {
+            fs::remove_dir_all(&new_dir)?;
+            return Err(e);
         }
-        let outer = format!(
-            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{dst}.avd\ntarget={}\n",
-            new_dir.display(),
-            fs::read_to_string(self.ini_path(src))
-                .ok()
-                .and_then(|t| parse_ini(&t).get("target").cloned())
-                .unwrap_or_default()
-        );
-        fs::write(self.ini_path(dst), outer)?;
         self.load(dst)
     }
 
@@ -306,7 +326,7 @@ impl AvdHome {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid config entry: {k:?}")));
             }
         }
-        let avd = self.load(name)?;
+        let avd = self.managed_avd(name)?;
         update_ini_file(&avd.dir.join("config.ini"), updates)
     }
 
@@ -328,13 +348,16 @@ impl AvdHome {
 
     pub fn delete_snapshot(&self, name: &str, snapshot: &str) -> io::Result<()> {
         Self::check(snapshot)?;
-        let avd = self.load(name)?;
-        fs::remove_dir_all(avd.dir.join("snapshots").join(snapshot))
+        let avd = self.managed_avd(name)?;
+        let snapshots = avd.dir.canonicalize()?.join("snapshots");
+        if snapshots.canonicalize()? != snapshots {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "redirected snapshot directory"));
+        }
+        fs::remove_dir_all(snapshots.join(snapshot))
     }
 }
 
 fn copy_dir_filtered(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -344,8 +367,9 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> io::Result<()> {
         }
         let to = dst.join(&name);
         if entry.file_type()?.is_dir() {
+            fs::create_dir(&to)?;
             copy_dir_filtered(&entry.path(), &to)?;
-        } else {
+        } else if entry.file_type()?.is_file() {
             fs::copy(entry.path(), &to)?;
         }
     }
@@ -430,6 +454,16 @@ mod tests {
         assert!(a.disk_size > 0);
         assert!(!a.play_store);
         fs::remove_dir_all(&h).unwrap();
+    }
+
+    #[test]
+    fn refuses_redirected_avd() {
+        let h = tmp("redirect");
+        make_avd(&h, "Original");
+        fs::copy(h.join("Original.ini"), h.join("Alias.ini")).unwrap();
+        assert!(AvdHome::new(&h).delete("Alias").is_err());
+        assert!(h.join("Original.avd/config.ini").is_file());
+        fs::remove_dir_all(h).unwrap();
     }
 
     #[test]

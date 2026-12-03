@@ -5,9 +5,15 @@ setlocal
 cd /d "%~dp0"
 if not exist logs mkdir logs
 echo Downloading Visual C++ Redistributable (x64)...
-curl.exe -L -sS -o "%TEMP%\vc_redist.x64.exe" https://aka.ms/vs/17/release/vc_redist.x64.exe
+curl.exe --proto "=https" --proto-redir "=https" -f -L -sS -o "%TEMP%\vc_redist.x64.exe" https://aka.ms/vs/17/release/vc_redist.x64.exe
 if errorlevel 1 (
   echo download failed
+  pause
+  exit /b 1
+)
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath (Join-Path $env:TEMP 'vc_redist.x64.exe'); if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Microsoft Corporation') { exit 1 }"
+if errorlevel 1 (
+  echo Microsoft signature verification failed
   pause
   exit /b 1
 )
