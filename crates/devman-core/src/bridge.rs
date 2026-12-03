@@ -208,7 +208,12 @@ impl SdkBridge {
         if out.success() {
             Ok(out)
         } else {
-            Err(err(format!("{what} 失敗: {}", out.stderr.trim().lines().last().unwrap_or(out.stdout.trim()))))
+            // Combine both streams: some tools (avdmanager) print only "null" on
+            // stderr and the real reason on stdout.
+            let tail: Vec<&str> = out.stdout.lines().chain(out.stderr.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+            let from = tail.len().saturating_sub(5);
+            let detail = if tail.is_empty() { format!("終了コード {}", out.status) } else { tail[from..].join(" / ") };
+            Err(err(format!("{what} 失敗: {detail}")))
         }
     }
 }
@@ -242,6 +247,10 @@ impl AvdRepository for SdkBridge {
             args.extend(["-d", device_id]);
         }
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        // avdmanager fails obscurely (NPE → "null") when the AVD directory is missing.
+        if let Some(dir) = &self.diag.avd_home {
+            let _ = std::fs::create_dir_all(dir);
+        }
         // avdmanager asks about a custom hardware profile; answer "no".
         let out = self.runner.run_with_input(self.tool(Tool::AvdManager)?, &args, "no\n")?;
         let out = Self::check(out, "AVD 作成")?;

@@ -992,7 +992,9 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
                     let api = w.image.as_deref().and_then(|p| p.split(';').nth(1)).unwrap_or("").trim_start_matches("android-").to_string();
                     if w.name.is_empty() {
                         let base = dev.map(|d| d.id.clone()).unwrap_or_else(|| "device".into());
-                        w.name = format!("{base}_API_{api}");
+                        let name = format!("{base}_API_{api}");
+                        // Device ids can contain spaces ("Nexus 6"); AVD names cannot.
+                        w.name = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
                     }
                     if w.fields.is_empty() {
                         w.fields = fields_from(&WIZARD_DEFAULTS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
