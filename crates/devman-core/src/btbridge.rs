@@ -823,4 +823,15 @@ mod tests {
         let none = FakeProbe(Output::default());
         assert!(env.dongles(&none).unwrap().is_empty());
     }
+
+    #[test]
+    fn parses_real_usb_probe_output() {
+        // bumble-usb-probe 0.0.236 on Windows, colours included.
+        let out = "\x1b[30;43mID 8087:0032\x1b[0m\n\x1b[34m  Bumble Transport Names:\x1b[0m \x1b[36musb:0\x1b[0m or \x1b[36musb:8087:0032\x1b[0m\n\x1b[32m  Bus/Device:            \x1b[0m 001/008\n\x1b[32m  Class:                 \x1b[0m Wireless Controller\n\x1b[32m  Subclass/Protocol:     \x1b[0m 1/1 [Bluetooth]\n\n";
+        let d = parse_usb_probe(out);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].index, 0);
+        assert_eq!(d[0].id, "8087:0032");
+        assert_eq!(d[0].label(), "usb:0（8087:0032）");
+    }
 }
