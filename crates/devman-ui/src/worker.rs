@@ -21,7 +21,7 @@ pub enum Cmd {
     UpdateConfig(String, BTreeMap<String, String>),
     Snapshots(String),
     DeleteSnapshot(String, String),
-    CreateAvd { name: String, image: String, install_image: bool, device: String, extra: BTreeMap<String, String> },
+    CreateAvd { job: u64, name: String, image: String, install_image: bool, device: String, extra: BTreeMap<String, String> },
     Disconnect(String),
     DeviceProps(String),
     LoadWizardData,
@@ -31,6 +31,19 @@ pub enum Cmd {
     Connect(String),
     FetchSetupInfo { need_sdk: bool, need_jdk: bool },
 }
+
+#[derive(Debug, Clone)]
+pub enum DlState {
+    Queued,
+    Running { text: String, pct: Option<f32> },
+    Creating,
+    Done,
+    Failed(String),
+}
+
+/// SDK installs run one at a time: concurrent sdkmanager runs on one SDK root
+/// can corrupt each other's temporary files.
+static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub enum Event {
     Refreshed { virtuals: Vec<VirtualDevice>, physical: Vec<AdbDevice>, adb_error: Option<String> },
@@ -46,7 +59,37 @@ pub enum Event {
     SetupLog(String),
     SetupDone(Result<(), String>),
     /// Popup state while a system image is downloaded and the AVD created.
-    Download { text: String, pct: Option<f32>, done: bool, error: Option<String> },
+    Download { job: u64, name: String, state: DlState },
+}
+
+/// Turn a raw sdkmanager progress line into a readable one:
+/// `...repository/sys-img/android/x86_64-36_r02.zip [####.]  99% ( 804.0 MB/ 805.1 MB) ETA:    1s`
+/// → `ダウンロード中: x86_64-36_r02.zip  99%（804.0 MB / 805.1 MB）残り 1s`.
+/// Lines that are not progress bars are returned unchanged.
+fn friendly_line(line: &str) -> String {
+    let Some(open) = line.find('[') else { return line.to_string() };
+    let Some(close) = line[open..].find(']').map(|c| c + open) else { return line.to_string() };
+    let label = line[..open].trim();
+    let rest = line[close + 1..].trim();
+    let Some(pct_end) = rest.find('%') else { return line.to_string() };
+    let pct = rest[..pct_end].trim();
+    if pct.is_empty() || !pct.chars().all(|c| c.is_ascii_digit()) {
+        return line.to_string();
+    }
+    let sizes = rest.find('(').and_then(|a| rest[a..].find(')').map(|b| rest[a + 1..a + b].split('/').map(str::trim).collect::<Vec<_>>().join(" / ")));
+    let eta = rest.split("ETA:").nth(1).map(str::trim).filter(|e| !e.is_empty() && !e.chars().all(|c| c == '-'));
+    let (verb, name) = match label.strip_prefix("Unzipping") {
+        Some(n) => ("展開中", n.trim().trim_end_matches('.')),
+        None => ("ダウンロード中", label.trim_start_matches('.').rsplit('/').next().unwrap_or(label)),
+    };
+    let mut out = format!("{verb}: {name}  {pct}%");
+    if let Some(sz) = sizes {
+        out.push_str(&format!("（{sz}）"));
+    }
+    if let Some(e) = eta {
+        out.push_str(&format!(" 残り {e}"));
+    }
+    out
 }
 
 /// `... 42% ...` in a tool output line → 0.42.
@@ -79,7 +122,23 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     Err(e) => send(Event::Error(e.to_string())),
                 }
             }
-            Cmd::Launch(n, o) => ok(bridge.launch(&n, &o), format!("{n} を起動しました")),
+            Cmd::Launch(n, o) => {
+                let r = bridge.launch(&n, &o);
+                let started = r.is_ok();
+                ok(r, format!("{n} を起動しました"));
+                if started {
+                    // The emulator fails fast (e.g. no hardware acceleration) and only
+                    // says so in its log; surface that instead of a silent no-op.
+                    let log = bridge.log_path(&n);
+                    for _ in 0..24 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        if let Some(msg) = std::fs::read(&log).ok().and_then(|b| devman_core::bridge::diagnose_emulator_log(&String::from_utf8_lossy(&b))) {
+                            send(Event::Error(format!("{n}: {msg}")));
+                            break;
+                        }
+                    }
+                }
+            }
             Cmd::Stop(s) => ok(bridge.stop(&s), format!("{s} を停止しました")),
             Cmd::Delete(n) => ok(bridge.delete_avd(&n), format!("{n} を削除しました")),
             Cmd::Duplicate(a, b) => ok(bridge.duplicate_avd(&a, &b).map(|_| ()), format!("{b} を作成しました")),
@@ -95,42 +154,42 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     send(Event::Snapshots(n, v));
                 }
             }
-            Cmd::CreateAvd { name, image, install_image, device, extra } => {
-                // Only the selected image is downloaded, and only when missing.
-                let dl = |text: String, pct: Option<f32>, done: bool, error: Option<String>| {
+            Cmd::CreateAvd { job, name, image, install_image, device, extra } => {
+                let dl = |state: DlState| {
                     if install_image {
-                        send(Event::Download { text, pct, done, error });
+                        send(Event::Download { job, name: name.clone(), state });
                     }
                 };
+                // Only the selected image is downloaded, and only when missing.
+                let _guard;
                 if install_image {
-                    dl(format!("{image} をダウンロード中…"), None, false, None);
-                    if let Err(e) = bridge.install_image(&image, &mut |l| dl(l.to_string(), percent_of(l), false, None)) {
-                        let msg = format!("システムイメージの取得に失敗: {e}");
-                        dl(String::new(), None, false, Some(msg.clone()));
-                        send(Event::Error(msg));
-                        return;
+                    dl(DlState::Queued);
+                    _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    if !bridge.image_installed(&image) {
+                        dl(DlState::Running { text: format!("{image} をダウンロード中…"), pct: None });
+                        if let Err(e) = bridge.install_image(&image, &mut |l| dl(DlState::Running { text: friendly_line(l), pct: percent_of(l) })) {
+                            let msg = format!("システムイメージの取得に失敗: {e}");
+                            dl(DlState::Failed(msg.clone()));
+                            send(Event::Error(msg));
+                            return;
+                        }
                     }
-                    dl("AVD を作成中…".into(), None, false, None);
+                    dl(DlState::Creating);
                 }
                 match bridge.create_avd(&name, &image, &device) {
-                Ok(_) => {
-                    // avdmanager normalizes the name; settings are applied on top.
-                    let r = if extra.is_empty() { Ok(()) } else { bridge.update_avd_config(&name, &extra) };
-                    match r {
-                        Ok(()) => {
-                            dl(String::new(), None, true, None);
-                            send(Event::Status(format!("{name} を作成しました")))
-                        }
-                        Err(e) => {
-                            dl(String::new(), None, true, None);
-                            send(Event::Error(format!("{name} は作成しましたが設定の反映に失敗: {e}")))
+                    Ok(_) => {
+                        // avdmanager normalizes the name; settings are applied on top.
+                        let r = if extra.is_empty() { Ok(()) } else { bridge.update_avd_config(&name, &extra) };
+                        dl(DlState::Done);
+                        match r {
+                            Ok(()) => send(Event::Status(format!("{name} を作成しました"))),
+                            Err(e) => send(Event::Error(format!("{name} は作成しましたが設定の反映に失敗: {e}"))),
                         }
                     }
-                }
-                Err(e) => {
-                    dl(String::new(), None, false, Some(e.to_string()));
-                    send(Event::Error(e.to_string()))
-                }
+                    Err(e) => {
+                        dl(DlState::Failed(e.to_string()));
+                        send(Event::Error(e.to_string()))
+                    }
                 }
             }
             Cmd::Disconnect(s) => match bridge.disconnect(&s) {
@@ -264,7 +323,20 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
 
 #[cfg(test)]
 mod tests {
-    use super::percent_of;
+    use super::{friendly_line, percent_of};
+
+    #[test]
+    fn friendly_progress_lines() {
+        assert_eq!(
+            friendly_line("...google.com/android/repository/sys-img/android/x86_64-36_r02.zip [#########.]  99% ( 804.0 MB/ 805.1 MB) ETA:    1s"),
+            "ダウンロード中: x86_64-36_r02.zip  99%（804.0 MB / 805.1 MB） 残り 1s"
+        );
+        assert_eq!(
+            friendly_line("Unzipping system-images/android-36/default/x86_64... [####]   1% (  23.1 MB/   1.9 GB) ETA: -----"),
+            "展開中: system-images/android-36/default/x86_64  1%（23.1 MB / 1.9 GB）"
+        );
+        assert_eq!(friendly_line("Warning: something"), "Warning: something");
+    }
 
     #[test]
     fn parses_percent() {

@@ -43,6 +43,14 @@ export struct FieldRow {
     choices: [string],
 }
 
+export struct JobRow {
+    name: string,
+    status: string,
+    progress: float,
+    failed: bool,
+    finished: bool,
+}
+
 export struct KV {
     k: string,
     v: string,
@@ -590,25 +598,32 @@ export component DownloadDialog inherits Window {
     title: "ダウンロード";
     default-font-family: Style.font;
     icon: @image-url("../assets/icon.png");
-    preferred-width: 560px;
-    preferred-height: 220px;
-    in property <string> heading;
-    in property <string> text;
-    in property <float> progress: -1;
-    in property <string> error;
-    in property <bool> finished;
+    preferred-width: 600px;
+    preferred-height: 320px;
+    in property <[JobRow]> jobs;
+    in property <bool> all-finished;
     callback dismiss();
     VerticalLayout {
         padding: Style.pad;
         spacing: Style.gap;
-        Text { text: root.heading; font-size: 16px; font-weight: 700; wrap: word-wrap; }
-        if root.error == "": Text { text: root.text; overflow: elide; font-size: 12px; }
-        if root.error == "" && !root.finished: ProgressIndicator { progress: root.progress < 0 ? 0 : root.progress; indeterminate: root.progress < 0; }
-        if root.error != "": Text { text: "エラー: " + root.error; color: Style.err; wrap: word-wrap; }
-        Rectangle { vertical-stretch: 1; }
+        Text { text: "システムイメージのダウンロードと AVD 作成"; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+        Text { text: "ダウンロードは 1 件ずつ順番に行います。"; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                for j in root.jobs: VerticalLayout {
+                    spacing: 4px;
+                    Text { text: j.name; font-weight: 700; overflow: elide; }
+                    Text { text: j.status; font-size: 12px; color: j.failed ? Style.err : Palette.foreground.with-alpha(0.8); wrap: word-wrap; }
+                    if !j.finished && !j.failed: ProgressIndicator { progress: j.progress < 0 ? 0 : j.progress; indeterminate: j.progress < 0; }
+                }
+            }
+        }
         HorizontalLayout {
             alignment: end;
-            Button { text: root.error != "" || root.finished ? "閉じる" : "バックグラウンドで続行"; clicked => { root.dismiss(); } }
+            Button { text: root.all-finished ? "閉じる" : "バックグラウンドで続行"; clicked => { root.dismiss(); } }
         }
     }
 }

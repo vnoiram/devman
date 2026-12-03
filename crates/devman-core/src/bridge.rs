@@ -355,6 +355,15 @@ impl DeviceBridge for SdkBridge {
 }
 
 impl SdkBridge {
+    /// Whether `system-images;<api>;<tag>;<abi>` is already present in the SDK.
+    pub fn image_installed(&self, package: &str) -> bool {
+        let parts: Vec<&str> = package.split(';').collect();
+        match (&self.diag.sdk, parts.as_slice()) {
+            (Some(sdk), ["system-images", api, tag, abi]) => sdk.path.join("system-images").join(api).join(tag).join(abi).join("package.xml").is_file(),
+            _ => false,
+        }
+    }
+
     /// `sdkmanager --list` with its output (repository fetch progress) streamed
     /// line by line, so a slow or stuck download is visible to the user.
     pub fn list_images_streaming(&self, on_line: &mut dyn FnMut(&str)) -> io::Result<Vec<SystemImage>> {
@@ -394,6 +403,43 @@ impl ImageCatalog for SdkBridge {
         let code = self.runner.run_streaming(tool, &[package.to_string()], on_line)?;
         if code == 0 { Ok(()) } else { Err(err(format!("sdkmanager が終了コード {code} で失敗しました"))) }
     }
+}
+
+/// Remove ANSI colour escapes (`ESC [ ... m`) from emulator log output.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Explain why an emulator exited early, from the start of its log. `None`
+/// when the log shows no error (yet).
+pub fn diagnose_emulator_log(log: &str) -> Option<String> {
+    let text = strip_ansi(log);
+    if text.contains("requires hardware acceleration") || text.contains("Virtualization extension is not supported") {
+        return Some(
+            "x86_64 エミュレーションにはハードウェア仮想化(Hyper-V / WHPX など)が必要ですが、この環境では使えません。\
+             Windows Sandbox や仮想マシンの中では動作しないことがあります。実機の Windows で、仮想化を有効にして試してください。"
+                .to_string(),
+        );
+    }
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ERROR") || l.starts_with("PANIC") || l.starts_with("FATAL"))
+        .map(|l| format!("エミュレーターのエラー: {l}"))
 }
 
 pub fn build_launch_args(avd_name: &str, opts: &LaunchOptions) -> Vec<String> {
@@ -549,6 +595,15 @@ mod tests {
         // Only unusual tags available: falls back instead of showing nothing.
         let odd = vec![mk("34", "google_apis_ps16k", "x86_64")];
         assert_eq!(recommended_images(&odd, crate::avd::FormFactor::Phone, "x86_64"), vec![0]);
+    }
+
+    #[test]
+    fn diagnoses_emulator_failures() {
+        let hw = "\u{1b}[0;39m\u{1b}[31mERROR        | x86_64 emulation currently requires hardware acceleration!\n";
+        assert!(diagnose_emulator_log(hw).unwrap().contains("ハードウェア仮想化"));
+        let other = "INFO | ok\nERROR        | Could not open disk\n";
+        assert_eq!(diagnose_emulator_log(other).unwrap(), "エミュレーターのエラー: ERROR        | Could not open disk");
+        assert_eq!(diagnose_emulator_log("INFO | booting\n"), None);
     }
 
     #[derive(Default)]

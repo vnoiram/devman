@@ -1,6 +1,6 @@
 //! Glue between the Slint UI and devman-core.
 
-use crate::worker::{self, Cmd, Event, SetupJob};
+use crate::worker::{self, Cmd, DlState, Event, SetupJob};
 use crate::*;
 use devman_core::avd::android_version;
 use devman_core::bridge::DeviceDefinition;
@@ -35,6 +35,15 @@ const EDIT_FIELDS: &[(&str, &str, &[&str])] = &[
     ("hw.keyboard", "ハードウェアキーボード", &["yes", "no"]),
     ("showDeviceFrame", "デバイスフレーム表示", &["yes", "no"]),
 ];
+
+struct JobInfo {
+    id: u64,
+    name: String,
+    status: String,
+    pct: f32,
+    failed: bool,
+    finished: bool,
+}
 
 #[derive(Clone)]
 struct EditField {
@@ -162,6 +171,8 @@ pub struct State {
     snaps: Option<SnapCtx>,
     log: Option<LogCtx>,
     download: Option<DownloadDialog>,
+    jobs: Vec<JobInfo>,
+    next_job: u64,
     setup: Option<SetupCtx>,
     wizard: Option<WizardCtx>,
 }
@@ -201,6 +212,8 @@ impl State {
             snaps: None,
             log: None,
             download: None,
+            jobs: vec![],
+            next_job: 1,
             setup: None,
             wizard: None,
         }
@@ -568,37 +581,37 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             ui.set_progress_text(ss(""));
             refresh_lists(ui, &st.borrow());
         }
-        Event::Download { text, pct, done, error } => {
-            let win = {
+        Event::Download { job, name, state } => {
+            {
                 let mut s = st.borrow_mut();
-                if s.download.is_none() {
-                    let w = DownloadDialog::new().expect("dialog");
-                    w.set_heading(ss("システムイメージをダウンロードして AVD を作成します"));
-                    w.on_dismiss({
-                        let st = st.clone();
-                        move || {
-                            if let Some(w) = st.borrow_mut().download.take() {
-                                let _ = w.hide();
-                            }
-                        }
-                    });
-                    let _ = w.show();
-                    s.download = Some(w);
+                if !s.jobs.iter().any(|j| j.id == job) {
+                    s.jobs.push(JobInfo { id: job, name, status: String::new(), pct: -1.0, failed: false, finished: false });
                 }
-                s.download.as_ref().map(|w| w.clone_strong())
-            };
-            if let Some(w) = win {
-                if done && error.is_none() {
-                    st.borrow_mut().download = None;
-                    let _ = w.hide();
-                } else {
-                    if !text.is_empty() {
-                        w.set_text(ss(&text));
+                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == job) {
+                    match state {
+                        DlState::Queued => j.status = "待機中…".into(),
+                        DlState::Running { text, pct } => {
+                            if !text.is_empty() {
+                                j.status = text;
+                            }
+                            j.pct = pct.unwrap_or(-1.0);
+                        }
+                        DlState::Creating => {
+                            j.status = "AVD を作成中…".into();
+                            j.pct = -1.0;
+                        }
+                        DlState::Done => {
+                            j.status = "完了".into();
+                            j.finished = true;
+                        }
+                        DlState::Failed(e) => {
+                            j.status = e;
+                            j.failed = true;
+                        }
                     }
-                    w.set_progress(pct.unwrap_or(-1.0));
-                    w.set_error(ss(error.unwrap_or_default()));
                 }
             }
+            sync_downloads(st);
         }
         Event::Progress(l) => {
             let mut s = st.borrow_mut();
@@ -819,6 +832,48 @@ fn read_log_tail(st: &State, name: &str) -> String {
             lines[lines.len().saturating_sub(300)..].join("\n")
         }
         Err(_) => "（ログがありません。devman から起動すると記録されます）".into(),
+    }
+}
+
+/// Create / update / close the download popup from the job list.
+fn sync_downloads(st: &Shared) {
+    let (rows, all_finished, any_failed) = {
+        let s = st.borrow();
+        let rows: Vec<JobRow> = s
+            .jobs
+            .iter()
+            .map(|j| JobRow { name: ss(&j.name), status: ss(&j.status), progress: j.pct, failed: j.failed, finished: j.finished })
+            .collect();
+        (rows, s.jobs.iter().all(|j| j.finished || j.failed), s.jobs.iter().any(|j| j.failed))
+    };
+    // Everything finished successfully: close quietly.
+    if all_finished && !any_failed {
+        let mut s = st.borrow_mut();
+        s.jobs.clear();
+        if let Some(w) = s.download.take() {
+            let _ = w.hide();
+        }
+        return;
+    }
+    let mut s = st.borrow_mut();
+    if s.download.is_none() {
+        let w = DownloadDialog::new().expect("dialog");
+        w.on_dismiss({
+            let st = st.clone();
+            move || {
+                let mut s = st.borrow_mut();
+                s.jobs.retain(|j| !(j.finished || j.failed));
+                if let Some(w) = s.download.take() {
+                    let _ = w.hide();
+                }
+            }
+        });
+        let _ = w.show();
+        s.download = Some(w);
+    }
+    if let Some(w) = &s.download {
+        w.set_jobs(model(rows));
+        w.set_all_finished(all_finished);
     }
 }
 
@@ -1047,7 +1102,10 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
             if let Some(w) = s.wizard.take() {
                 let image = w.image.clone().unwrap_or_default();
                 let install_image = !s.images.iter().any(|i| i.package == image && i.installed);
+                let job = s.next_job;
+                s.next_job += 1;
                 s.send(Cmd::CreateAvd {
+                    job,
                     name: w.name.trim().to_string(),
                     image,
                     install_image,
