@@ -27,6 +27,7 @@ EOF
     echo cfg > "$d/etc/ld.config.arm64.txt"
     echo unrelated > "$d/etc/hosts"
     echo ':arm64_exe:M::x:y:/system/bin/runner:' > "$d/etc/binfmt_misc/arm64_exe"
+    echo ':arm_exe:M::x:y:/system/bin/runner32:' > "$d/etc/binfmt_misc/arm_exe"
     echo runner > "$d/bin/ndk_translation_program_runner_binfmt_misc_arm64"
 }
 
@@ -101,6 +102,7 @@ check() { # name image binfmt
     lacks "$s/etc/hosts" || ok=1
     if [ "$3" = 1 ]; then
         has "$s/etc/binfmt_misc/arm64_exe" || ok=1
+        lacks "$s/etc/binfmt_misc/arm_exe" || ok=1
         has "$s/bin/ndk_translation_program_runner_binfmt_misc_arm64" || ok=1
     else
         lacks "$s/etc/binfmt_misc" || ok=1

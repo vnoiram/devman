@@ -210,7 +210,12 @@ for f in $(list_dir "$t" "$fs" "$p/etc"); do
     esac
 done
 if [ "$binfmt" = 1 ]; then
-    get_dir "$t" "$fs" "$p/etc/binfmt_misc" "$out/system/etc"
+    # Only the arm64 entries: 64-bit-only images still list arm (32-bit)
+    # entries whose runner is not in the image.
+    mkdir -p "$out/system/etc/binfmt_misc"
+    for f in $(list_dir "$t" "$fs" "$p/etc/binfmt_misc"); do
+        case "$f" in arm64_*) get_file "$t" "$fs" "$p/etc/binfmt_misc/$f" "$out/system/etc/binfmt_misc/$f" || true ;; esac
+    done
     for f in $(list_dir "$t" "$fs" "$p/bin"); do
         case "$f" in *ndk_translation_program_runner*) get_file "$t" "$fs" "$p/bin/$f" "$out/system/bin/$f" || true ;; esac
     done
