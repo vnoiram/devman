@@ -305,6 +305,9 @@ impl SdkBridge {
             all.push('\n');
             on_line(l);
         })?;
+        // Keep the raw output for diagnosing parse problems.
+        let _ = std::fs::create_dir_all(&self.log_dir);
+        let _ = std::fs::write(self.log_dir.join("sdkmanager-list.log"), &all);
         if code != 0 {
             let last = all.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
             return Err(err(format!("sdkmanager --list 失敗 (終了コード {code}): {}", last.trim())));
@@ -398,23 +401,26 @@ pub fn parse_sdkmanager_images(out: &str) -> Vec<SystemImage> {
         if t.starts_with("Available Updates") {
             break;
         }
-        let cells: Vec<&str> = t.split('|').map(|c| c.trim()).collect();
-        if cells.len() < 3 || !cells[0].starts_with("system-images;") {
+        let mut cells: Vec<String> = t.split('|').map(|c| c.trim().to_string()).collect();
+        // Some listings use the path form (system-images/android-34/tag/abi).
+        cells[0] = cells[0].replace('/', ";");
+        if !cells[0].starts_with("system-images;") {
             continue;
         }
         let parts: Vec<&str> = cells[0].split(';').collect();
         if parts.len() != 4 {
             continue;
         }
+        let description = cells.get(2).cloned().unwrap_or_default();
         if v.iter().any(|i| i.package == cells[0]) {
             continue;
         }
         v.push(SystemImage {
-            package: cells[0].to_string(),
+            package: cells[0].clone(),
             api: parts[1].trim_start_matches("android-").to_string(),
             tag: parts[2].to_string(),
             abi: parts[3].to_string(),
-            description: cells[2].to_string(),
+            description,
             installed: installed_section,
         });
     }
@@ -426,6 +432,15 @@ mod tests {
     use super::*;
     use crate::sdk::Env;
     use std::sync::Mutex;
+
+    #[test]
+    fn parses_path_form_and_bare_lines() {
+        let out = "Available Packages:\n  system-images/android-35/google_apis/x86_64 | 1 | Google APIs\n  system-images;android-canary-20261104;google_apis_ps16k;x86_64\n";
+        let v = parse_sdkmanager_images(out);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].tag, "google_apis");
+        assert_eq!(v[1].api, "canary-20261104");
+    }
 
     #[derive(Default)]
     struct Mock {

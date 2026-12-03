@@ -1,6 +1,7 @@
 //! Background worker: runs blocking SDK operations off the UI thread.
 
 use devman_core::bridge::DeviceDefinition;
+use devman_core::cache;
 use devman_core::{
     AdbDevice, AvdRepository, DeviceBridge, ImageCatalog, LaunchOptions, SdkBridge, SystemImage, VirtualDevice,
 };
@@ -106,17 +107,35 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 }
             }
             Cmd::LoadWizardData => {
+                let cache = bridge.log_dir.parent().unwrap_or(&bridge.log_dir).join("cache");
+                let (cd, ci) = (cache::load_defs(&cache), cache::load_images(&cache));
+                if !cd.is_empty() {
+                    send(Event::Defs(cd));
+                }
+                if !ci.is_empty() {
+                    send(Event::Images(ci));
+                }
                 match bridge.list_device_definitions() {
-                    Ok(d) => send(Event::Defs(d)),
+                    Ok(d) => {
+                        let _ = cache::save_defs(&cache, &d);
+                        send(Event::Defs(d));
+                    }
                     Err(e) => send(Event::Error(e.to_string())),
                 }
                 match bridge.list_images_streaming(&mut |l| send(Event::Progress(l.to_string()))) {
-                    Ok(i) => send(Event::Images(i)),
+                    Ok(i) => {
+                        let _ = cache::save_images(&cache, &i);
+                        send(Event::Images(i));
+                    }
                     Err(e) => send(Event::Error(e.to_string())),
                 }
             }
             Cmd::ListImages => match bridge.list_images_streaming(&mut |l| send(Event::Progress(l.to_string()))) {
-                Ok(i) => send(Event::Images(i)),
+                Ok(i) => {
+                    let cache = bridge.log_dir.parent().unwrap_or(&bridge.log_dir).join("cache");
+                    let _ = cache::save_images(&cache, &i);
+                    send(Event::Images(i));
+                }
                 Err(e) => send(Event::Error(e.to_string())),
             },
             Cmd::InstallImage(p) => {

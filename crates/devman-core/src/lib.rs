@@ -3,6 +3,7 @@
 pub mod adb;
 pub mod avd;
 pub mod bridge;
+pub mod cache;
 pub mod ini;
 pub mod installer;
 pub mod runner;
