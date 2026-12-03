@@ -79,6 +79,7 @@ impl SystemImage {
             "android-wear" => "Wear OS".into(),
             "android-automotive" => "Automotive".into(),
             "android-desktop" => "Desktop".into(),
+            "google-xr" => "Android XR".into(),
             t => t.to_string(),
         }
     }
@@ -92,11 +93,13 @@ impl SystemImage {
             F::Wear => t.contains("wear"),
             F::Automotive => t.contains("automotive"),
             F::Desktop => t.contains("desktop"),
+            F::Xr => t.contains("xr"),
             F::Phone | F::Tablet => {
                 !(t.contains("tv")
                     || t.contains("wear")
                     || t.contains("automotive")
-                    || t.contains("desktop"))
+                    || t.contains("desktop")
+                    || t.contains("xr"))
             }
         }
     }
@@ -694,6 +697,24 @@ pub fn parse_sdkmanager_images(out: &str) -> Vec<SystemImage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn images_match_form_factors() {
+        use crate::avd::FormFactor as F;
+        let img = |tag: &str| SystemImage {
+            package: String::new(),
+            api: "35".into(),
+            tag: tag.into(),
+            abi: "x86_64".into(),
+            description: String::new(),
+            installed: false,
+        };
+        assert!(img("google-xr").suits(F::Xr));
+        assert!(!img("google-xr").suits(F::Phone));
+        assert!(!img("google_apis_playstore").suits(F::Xr));
+        assert!(img("google_apis_playstore").suits(F::Tablet));
+        assert_eq!(img("google-xr").target_label(), "Android XR");
+    }
+
     use super::*;
     use crate::sdk::Env;
     use std::sync::Mutex;

@@ -15,16 +15,19 @@ pub enum FormFactor {
     Desktop,
     Tv,
     Automotive,
+    Xr,
 }
 
 impl FormFactor {
-    pub const ALL: [FormFactor; 6] = [
+    /// Same categories, in the same order, as Android Studio's Device Manager.
+    pub const ALL: [FormFactor; 7] = [
         Self::Phone,
         Self::Tablet,
         Self::Wear,
         Self::Desktop,
         Self::Tv,
         Self::Automotive,
+        Self::Xr,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +38,7 @@ impl FormFactor {
             Self::Desktop => "Desktop",
             Self::Tv => "TV",
             Self::Automotive => "Automotive",
+            Self::Xr => "XR",
         }
     }
 
@@ -42,7 +46,15 @@ impl FormFactor {
     pub fn classify(tag: Option<&str>, device: &str) -> Self {
         let tag = tag.unwrap_or("").to_ascii_lowercase();
         let d = device.to_ascii_lowercase();
-        if tag.contains("wear") || d.contains("wear") {
+        if tag.contains("xr")
+            || d.starts_with("xr")
+            || d.contains("xr_")
+            || d.contains(" xr")
+            || d.contains("glasses")
+            || d.contains("headset")
+        {
+            Self::Xr
+        } else if tag.contains("wear") || d.contains("wear") {
             Self::Wear
         } else if tag.contains("tv")
             || d.contains("tv_")
@@ -55,7 +67,8 @@ impl FormFactor {
         } else if tag.contains("desktop") || d.contains("desktop") {
             Self::Desktop
         } else if d.contains("tablet")
-            || d.contains("fold")
+            // Foldables are listed under Phone, as in Android Studio.
+            || d.contains("freeform")
             || d.contains("nexus_7")
             || d.contains("nexus_9")
             || d.contains("nexus_10")
@@ -591,6 +604,50 @@ mod tests {
             FormFactor::Tablet
         );
         assert_eq!(FormFactor::classify(None, "pixel_7"), FormFactor::Phone);
+        assert_eq!(
+            FormFactor::classify(Some("google-xr"), "xr_headset_device"),
+            FormFactor::Xr
+        );
+        assert_eq!(
+            FormFactor::classify(None, "xr_headset_device XR Headset"),
+            FormFactor::Xr
+        );
+        assert_eq!(
+            FormFactor::classify(None, "ai_glasses_device AI Glasses"),
+            FormFactor::Xr
+        );
+        assert_eq!(
+            FormFactor::classify(None, "pixel_fold Pixel Fold"),
+            FormFactor::Phone
+        );
+        assert_eq!(
+            FormFactor::classify(None, "7.6in Foldable"),
+            FormFactor::Phone
+        );
+        assert_eq!(
+            FormFactor::classify(None, "13.5in Freeform"),
+            FormFactor::Tablet
+        );
+        assert_eq!(
+            FormFactor::classify(Some("android-desktop"), "medium_desktop"),
+            FormFactor::Desktop
+        );
+        assert_eq!(
+            FormFactor::classify(
+                Some("android-automotive-playstore"),
+                "automotive_1024p_landscape"
+            ),
+            FormFactor::Automotive
+        );
+        // No false XR match on ordinary names.
+        assert_eq!(
+            FormFactor::classify(None, "nexus_5x Nexus 5X"),
+            FormFactor::Phone
+        );
+        assert_eq!(
+            FormFactor::ALL.map(|f| f.label()).join(","),
+            "Phone,Tablet,Wear OS,Desktop,TV,Automotive,XR"
+        );
         assert_eq!(api_label("34"), "API 34 (Android 14 UpsideDownCake)");
         assert_eq!(api_label("UpsideDownCake"), "API UpsideDownCake");
         assert_eq!(api_label("37.0"), "API 37.0 (Android 17 CinnamonBun)");

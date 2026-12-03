@@ -8,6 +8,7 @@ Android SDK の CLI ツール（`emulator` / `adb` / `avdmanager` / `sdkmanager`
 ## 機能
 - SDK / AVD ホームの自動検出と診断表示
 - 仮想デバイス一覧、起動（通常 / Cold boot / Wipe data / スナップショット指定）、停止
+- デバイス種別の分類（Phone / Tablet / Wear OS / Desktop / TV / Automotive / XR）
 - 物理デバイス一覧（`adb devices -l`）
 - AVD 作成・削除・複製・config.ini 編集（RAM / ストレージ / GPU）
 - システムイメージ一覧とインストール（進捗表示）
