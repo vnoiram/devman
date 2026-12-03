@@ -121,8 +121,9 @@ pub(super) fn other_rows(st: &State) -> Vec<(VmRow, bool)> {
     let mut rows = Vec::new();
     for (vm, running) in &st.qemu {
         let mut sub = vec![
-            format!("RAM {} MB", vm.memory_mb),
-            format!("CPU {}", vm.cpus),
+            qemu::accel_label(vm, &host).to_string(),
+            format!("{} vCPU", vm.cpus),
+            format!("{} MB", vm.memory_mb),
         ];
         if let Some(p) = vm.adb_port {
             sub.push(format!("adb 127.0.0.1:{p}"));
@@ -157,7 +158,8 @@ pub(super) fn other_rows(st: &State) -> Vec<(VmRow, bool)> {
             format!("{} × {}", c.width, c.height),
             format!("{} dpi", c.dpi),
             c.serial(),
-            format!("WSL {}", c.distro),
+            format!("WSL2 {}", c.distro),
+            "ソフトウェア描画".into(),
         ];
         if running.is_none() {
             sub.push("状態不明".into());
@@ -282,9 +284,19 @@ fn open_folder(ui: &MainWindow, st: &Shared, dir: &Path) {
     }
 }
 
-fn show_details(st: &Shared, heading: String, summary: Vec<(&str, String)>, config: String) {
+fn show_details(
+    st: &Shared,
+    key: &VmKey,
+    arm: &ArmSupport,
+    summary: Vec<(&str, String)>,
+    config: String,
+) {
     let win = DetailsDialog::new().expect("dialog");
-    win.set_heading(ss(heading));
+    win.set_heading(ss(format!("Details: {}", key.name)));
+    win.set_backend(key.backend.index());
+    win.set_arm(arm.code());
+    win.set_arm_label(ss(arm.badge()));
+    win.set_config_title(ss("定義（JSON）"));
     win.set_summary(model(
         summary
             .into_iter()
@@ -329,6 +341,72 @@ fn show_text(st: &Shared, heading: String, text: String, reload: impl Fn() + 'st
     st.borrow_mut().log = Some(LogCtx { win });
 }
 
+/// Edit dialog for QEMU / container settings; `make` turns the values into a command.
+fn open_form_edit(
+    ui: &MainWindow,
+    st: &Shared,
+    name: &str,
+    fields: Vec<EditField>,
+    make: impl Fn(&BTreeMap<String, String>) -> Result<ExtCmd, String> + 'static,
+) {
+    let win = EditDialog::new().expect("dialog");
+    win.set_heading(ss(format!("Edit: {name}")));
+    win.set_fields(fields_model(&fields));
+    win.on_field_edited({
+        let st = st.clone();
+        move |i, v| {
+            if let Some(e) = &mut st.borrow_mut().edit {
+                if let Some(f) = e.fields.get_mut(i as usize) {
+                    f.value = v.to_string();
+                }
+            }
+        }
+    });
+    win.on_save({
+        let (st, weak) = (st.clone(), ui.as_weak());
+        move || {
+            let values: BTreeMap<String, String> = match &st.borrow().edit {
+                Some(e) => e
+                    .fields
+                    .iter()
+                    .map(|f| (f.key.to_string(), f.value.clone()))
+                    .collect(),
+                None => return,
+            };
+            match make(&values) {
+                Ok(cmd) => {
+                    st.borrow().send_ext(cmd);
+                    if let Some(e) = st.borrow_mut().edit.take() {
+                        let _ = e.win.hide();
+                    }
+                }
+                Err(msg) => {
+                    if let Some(ui) = weak.upgrade() {
+                        set_status(&ui, format!("エラー: {msg}"));
+                    }
+                    if let Some(e) = &st.borrow().edit {
+                        e.win.set_heading(ss(format!("Edit: {} — {msg}", e.name)));
+                    }
+                }
+            }
+        }
+    });
+    win.on_cancel({
+        let st = st.clone();
+        move || {
+            if let Some(e) = st.borrow_mut().edit.take() {
+                let _ = e.win.hide();
+            }
+        }
+    });
+    let _ = win.show();
+    st.borrow_mut().edit = Some(EditCtx {
+        win,
+        name: name.to_string(),
+        fields,
+    });
+}
+
 fn tail(path: &Path, n: usize) -> String {
     match std::fs::read_to_string(path) {
         Ok(t) => {
@@ -358,7 +436,8 @@ pub(super) fn more_other(ui: &MainWindow, st: &Shared, key: &VmKey, action: &str
             let running = st.borrow().qemu.iter().any(|(v, r)| v.name == name && *r);
             show_details(
                 st,
-                format!("Details: {name}"),
+                key,
+                &vm.arm_support(),
                 vec![
                     ("方式", "QEMU 直接".into()),
                     ("アーキテクチャ", vm.arch.key().into()),
@@ -416,6 +495,108 @@ pub(super) fn more_other(ui: &MainWindow, st: &Shared, key: &VmKey, action: &str
                 move |_| st2.borrow().send_ext(ExtCmd::QemuDelete(n.clone())),
             );
         }
+        (Backend::Qemu, "edit") => {
+            let Some(vm) = find_qemu(&st.borrow(), &name).cloned() else {
+                return;
+            };
+            let fields = vec![
+                field("memory", "メモリ (MB)", &[], vm.memory_mb.to_string()),
+                field("cpus", "CPU 数", &[], vm.cpus.to_string()),
+                field(
+                    "iso",
+                    "インストール用 ISO（空欄でなし）",
+                    &[],
+                    vm.iso
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                ),
+                field(
+                    "adb_port",
+                    "adb の転送ポート（空欄で転送なし）",
+                    &[],
+                    vm.adb_port.map(|p| p.to_string()).unwrap_or_default(),
+                ),
+            ];
+            open_form_edit(ui, st, &name, fields, move |f| {
+                let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+                let parse = |k: &str, lo: u32, hi: u32, label: &str| {
+                    get(k)
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (lo..=hi).contains(v))
+                        .ok_or(format!("{label} は {lo}〜{hi} で入力してください"))
+                };
+                let iso = match get("iso") {
+                    s if s.is_empty() => None,
+                    s => {
+                        let p = PathBuf::from(&s);
+                        if !(p.is_absolute() && p.is_file()) {
+                            return Err("ISO が見つかりません（絶対パスで指定してください）".into());
+                        }
+                        Some(p)
+                    }
+                };
+                let adb_port = match get("adb_port") {
+                    s if s.is_empty() => None,
+                    _ => Some(parse("adb_port", 1024, 65535, "adb のポート")? as u16),
+                };
+                Ok(ExtCmd::QemuUpdate(QemuVm {
+                    memory_mb: parse("memory", 512, 262_144, "メモリ")?,
+                    cpus: parse("cpus", 1, 64, "CPU 数")?,
+                    iso,
+                    adb_port,
+                    ..vm.clone()
+                }))
+            });
+        }
+        (Backend::Qemu, "duplicate") => {
+            let st2 = st.clone();
+            let src = name.clone();
+            show_prompt(
+                st,
+                "VM を複製",
+                &format!("複製元: {name}（停止中であること。ディスクも複製します）\n新しい名前（英数字 _ -）"),
+                Some(&format!("{name}-copy")),
+                "複製",
+                false,
+                move |dst| {
+                    st2.borrow()
+                        .send_ext(ExtCmd::QemuDuplicate(src.clone(), dst.trim().to_string()))
+                },
+            );
+        }
+        (Backend::Container, "edit") => {
+            let Some(c) = find_ctr(&st.borrow(), &name).map(|(c, _)| c.clone()) else {
+                return;
+            };
+            let fields = vec![
+                field("width", "画面の幅", &[], c.width.to_string()),
+                field("height", "画面の高さ", &[], c.height.to_string()),
+                field("dpi", "DPI", &[], c.dpi.to_string()),
+                field(
+                    "memory",
+                    "メモリ上限 (MB、0 で無制限)",
+                    &[],
+                    c.memory_mb.to_string(),
+                ),
+            ];
+            open_form_edit(ui, st, &name, fields, move |f| {
+                let parse = |k: &str, lo: u32, hi: u32, label: &str| {
+                    f.get(k)
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .filter(|v| (lo..=hi).contains(v))
+                        .ok_or(format!("{label} は {lo}〜{hi} で入力してください"))
+                };
+                Ok(ExtCmd::CtrEdit {
+                    name: c.name.clone(),
+                    width: parse("width", 320, 4096, "幅")?,
+                    height: parse("height", 320, 4096, "高さ")?,
+                    dpi: parse("dpi", 120, 640, "DPI")?,
+                    memory_mb: parse("memory", 0, 262_144, "メモリ上限")?,
+                })
+            });
+        }
         (Backend::Container, "screen") => st.borrow().send_ext(ExtCmd::CtrScreen(name)),
         (Backend::Container, "apk" | "features" | "verify-arm") => {
             guest_action(ui, st, key, action)
@@ -428,7 +609,8 @@ pub(super) fn more_other(ui: &MainWindow, st: &Shared, key: &VmKey, action: &str
             let arm = ctr_arm(&st.borrow(), &c);
             show_details(
                 st,
-                format!("Details: {name}"),
+                key,
+                &arm,
                 vec![
                     ("方式", "コンテナ（Redroid on WSL2 + Docker）".into()),
                     ("イメージ", c.image.clone()),
@@ -1093,8 +1275,10 @@ pub(super) fn wire_wizard(win: &WizardDialog, st: &Shared) {
             let Some(b) = Backend::from_index(i).filter(|b| backend_usable(&s, *b)) else {
                 return;
             };
+            let mut dbl = false;
             if let Some(w) = &mut s.wizard {
                 w.backend = b;
+                dbl = double_click(&mut w.last_click, 200_000 + i);
             }
             if s.settings.last_backend != b.key() {
                 s.settings.last_backend = b.key().to_string();
@@ -1103,6 +1287,11 @@ pub(super) fn wire_wizard(win: &WizardDialog, st: &Shared) {
                 }
             }
             wizard_refresh(&mut s);
+            let win = s.wizard.as_ref().map(|w| w.win.clone_strong());
+            drop(s);
+            if let (true, Some(win)) = (dbl, win) {
+                win.invoke_next();
+            }
         }
     });
     win.on_form_edited({

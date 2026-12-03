@@ -517,6 +517,12 @@ fn avd_row(v: &VirtualDevice) -> VmRow {
     if a.play_store {
         sub.push("Play Store".into());
     }
+    if devman_core::profile::Profile::load(&a.dir)
+        .bluetooth
+        .enabled
+    {
+        sub.push("BT ブリッジ".into());
+    }
     if let Some(s) = &v.running_serial {
         sub.push(s.clone());
     }
@@ -1119,6 +1125,18 @@ fn open_details(st: &Shared, name: &str) {
     let kv = |k: &str, v: String| KV { k: ss(k), v: ss(v) };
     let win = DetailsDialog::new().expect("dialog");
     win.set_heading(ss(format!("Details: {}", a.display_name)));
+    win.set_backend(Backend::AndroidEmulator.index());
+    win.set_arm(v.arm.code());
+    win.set_arm_label(ss(v.arm.badge()));
+    let profile = devman_core::profile::Profile::load(&a.dir);
+    let arm_text = match &profile.arm_verified {
+        Some(av) if matches!(v.arm, ArmSupport::Translated { .. }) => format!(
+            "{}（確認: {}）",
+            v.arm.describe(),
+            devman_core::profile::format_time(av.at)
+        ),
+        _ => v.arm.describe(),
+    };
     win.set_summary(model(vec![
         kv("Name", a.name.clone()),
         kv("Type", a.form_factor.label().into()),
@@ -1133,6 +1151,14 @@ fn open_details(st: &Shared, name: &str) {
         kv("Device", a.device.clone().unwrap_or_default()),
         kv("System image tag", a.tag.clone().unwrap_or_default()),
         kv("Play Store", if a.play_store { "Yes" } else { "No" }.into()),
+        kv("ARM アプリ", arm_text),
+        kv(
+            "Bluetooth",
+            match (profile.bluetooth.enabled, profile.bluetooth.usb_index) {
+                (true, Some(i)) => format!("ブリッジを使う（usb:{i}）"),
+                _ => "使わない".into(),
+            },
+        ),
         kv("Size on disk", format_size(a.disk_size)),
         kv("Location", a.dir.display().to_string()),
         kv(
@@ -2416,6 +2442,58 @@ mod tests {
         ui.invoke_more("container:Pixel".into(), "features".into());
         assert_eq!(st.borrow().features.as_ref().unwrap().win.get_backend(), 2);
         assert!(st.borrow().features.as_ref().unwrap().win.get_running());
+        let d = st.borrow().details.as_ref().unwrap().clone_strong();
+        assert_eq!(
+            (d.get_backend(), d.get_arm_label().as_str()),
+            (2, "ARM64 ✓ 変換")
+        );
+
+        // Container edit: only resolution, DPI and memory; invalid values are reported.
+        ui.invoke_more("container:Pixel".into(), "edit".into());
+        let e = st.borrow().edit.as_ref().unwrap().win.clone_strong();
+        assert_eq!(e.get_fields().row_count(), 4);
+        e.invoke_field_edited(0, "10".into());
+        e.invoke_save();
+        assert!(e.get_heading().contains("幅"), "{}", e.get_heading());
+        assert!(st.borrow().edit.is_some());
+        e.invoke_cancel();
+
+        // QEMU rows: accel in the subtitle, edit dialog.
+        handle_event(
+            &ui,
+            &st,
+            Event::Others {
+                qemu: vec![(
+                    devman_core::qemu::QemuVm {
+                        name: "vm1".into(),
+                        arch: devman_core::qemu::Arch::Aarch64,
+                        memory_mb: 4096,
+                        cpus: 4,
+                        disk: devman_core::qemu::Disk::Managed,
+                        iso: None,
+                        adb_port: Some(5655),
+                        dir: std::env::temp_dir(),
+                    },
+                    false,
+                )],
+                containers: vec![],
+                error: None,
+            },
+        );
+        let q = ui.get_vms().iter().find(|r| r.key == "qemu:vm1").unwrap();
+        assert!(q.subtitle.starts_with("TCG"), "{}", q.subtitle);
+        assert_eq!(q.arm_label, "");
+        ui.invoke_more("qemu:vm1".into(), "edit".into());
+        assert_eq!(
+            st.borrow()
+                .edit
+                .as_ref()
+                .unwrap()
+                .win
+                .get_fields()
+                .row_count(),
+            4
+        );
     }
 
     #[test]
@@ -2458,7 +2536,8 @@ mod tests {
         assert_eq!(win.get_backend(), 2);
         assert_eq!(st.borrow().settings.last_backend, "container");
         assert!(win.get_can_next());
-        win.invoke_next();
+        // A second click on the same card goes on, like the other lists.
+        win.invoke_select_backend(2);
         assert_eq!(win.get_step(), 1);
         assert_eq!(win.get_last_step(), 1);
         assert!(win.get_form_fields().row_count() >= 8);

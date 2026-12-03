@@ -93,7 +93,7 @@ global Style {
         return b == 0 ? self.avd : b == 1 ? self.qemu : self.ctr;
     }
     public pure function arm-color(a: int) -> color {
-        return a == 2 ? self.ok : a == 1 || a == 3 ? self.warn : Palette.foreground.with-alpha(0.55);
+        return a == 2 ? self.ok : a == 3 || a == 4 ? self.warn : Palette.foreground.with-alpha(0.6);
     }
 }
 
@@ -116,10 +116,23 @@ component Badge inherits Rectangle {
     }
 }
 
-component BackendBadge inherits Badge {
+component BackendBadge inherits Rectangle {
     in property <int> backend;
-    text: root.backend == 0 ? "AVD" : root.backend == 1 ? "QEMU" : "CTR";
-    c: Style.backend-color(root.backend);
+    // Told apart by text and shape, not only colour: AVD filled, QEMU outline, CTR tinted with a thick edge.
+    height: 20px;
+    width: label.preferred-width + 12px;
+    border-radius: root.backend == 1 ? 2px : 10px;
+    background: root.backend == 0 ? Style.avd : root.backend == 1 ? transparent : Style.ctr.with-alpha(0.14);
+    border-width: root.backend == 2 ? 2px : 1px;
+    border-color: Style.backend-color(root.backend);
+    label := Text {
+        text: root.backend == 0 ? "AVD" : root.backend == 1 ? "QEMU" : "CTR";
+        color: root.backend == 0 ? Palette.background : Style.backend-color(root.backend);
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 component ArmBadge inherits Badge {
@@ -325,7 +338,7 @@ export component MainWindow inherits Window {
                                 }
                                 Text { text: vm.kind; width: 70px; vertical-alignment: center; overflow: elide; }
                                 Text { text: vm.api; width: 150px; vertical-alignment: center; overflow: elide; }
-                                Text { text: vm.accel == "" ? vm.abi : vm.abi + " · " + vm.accel; width: 96px; vertical-alignment: center; overflow: elide; }
+                                Text { text: vm.abi; width: 96px; vertical-alignment: center; overflow: elide; }
                                 Text { text: vm.size; width: 80px; vertical-alignment: center; overflow: elide; }
                                 HorizontalLayout {
                                     width: 130px;
@@ -367,8 +380,8 @@ export component MainWindow inherits Window {
                                                 if vm.backend == 0: Button { text: "Bluetooth…"; clicked => { root.more(vm.key, "bluetooth"); menu.close(); } }
                                                 if vm.backend != 2: Button { text: "Show on Disk"; clicked => { root.more(vm.key, "disk"); menu.close(); } }
                                                 Button { text: "View Details"; clicked => { root.more(vm.key, "details"); menu.close(); } }
-                                                if vm.backend == 0: Button { text: "Edit"; clicked => { root.more(vm.key, "edit"); menu.close(); } }
-                                                if vm.backend == 0: Button { text: "Duplicate"; clicked => { root.more(vm.key, "duplicate"); menu.close(); } }
+                                                Button { text: "Edit"; clicked => { root.more(vm.key, "edit"); menu.close(); } }
+                                                if vm.backend != 2: Button { text: "Duplicate"; clicked => { root.more(vm.key, "duplicate"); menu.close(); } }
                                                 if vm.backend == 0: Button { text: "Snapshots"; clicked => { root.more(vm.key, "snapshots"); menu.close(); } }
                                                 Button { text: "Logs"; clicked => { root.more(vm.key, "logs"); menu.close(); } }
                                                 if vm.backend == 2: Button { text: "データを初期化"; clicked => { root.more(vm.key, "wipe"); menu.close(); } }
@@ -593,18 +606,27 @@ export component DetailsDialog inherits Window {
     in property <string> heading;
     in property <[KV]> summary;
     in property <[KV]> config;
+    in property <string> config-title: "config.ini";
+    in property <int> backend: -1;
+    in property <int> arm;
+    in property <string> arm-label;
     callback dismiss();
     VerticalLayout {
         padding: Style.pad;
         spacing: Style.gap;
-        Text { text: root.heading; font-size: 18px; font-weight: 700; overflow: elide; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.heading; font-size: 18px; font-weight: 700; overflow: elide; horizontal-stretch: 1; }
+            if root.backend >= 0: VerticalLayout { alignment: center; BackendBadge { backend: root.backend; } }
+            if root.arm-label != "": VerticalLayout { alignment: center; ArmBadge { arm: root.arm; label: root.arm-label; } }
+        }
         for s in root.summary: HorizontalLayout {
             spacing: 12px;
             Text { text: s.k; width: 160px; color: Palette.foreground.with-alpha(0.7); }
             Text { text: s.v; horizontal-stretch: 1; wrap: word-wrap; }
         }
         Rectangle { height: 1px; background: Style.line; }
-        Text { text: "config.ini"; font-weight: 700; }
+        Text { text: root.config-title; font-weight: 700; }
         ListView {
             vertical-stretch: 1;
             for c in root.config: HorizontalLayout {

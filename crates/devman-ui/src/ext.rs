@@ -89,6 +89,16 @@ pub enum ExtCmd {
         force: bool,
     },
     QemuDelete(String),
+    QemuUpdate(QemuVm),
+    QemuDuplicate(String, String),
+    /// New resolution / DPI / memory: the container is created again, the data kept.
+    CtrEdit {
+        name: String,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        memory_mb: u32,
+    },
     CtrCreate {
         job: u64,
         spec: NewContainer,
@@ -608,6 +618,43 @@ pub fn spawn(ctx: Ctx, cmd: ExtCmd, tx: Sender<Event>) {
             ExtCmd::QemuDelete(name) => {
                 let r = ctx.data_dir().and_then(|d| QemuRepo::new(d).delete(&name));
                 ok(r, format!("{name} を削除しました"));
+            }
+            ExtCmd::QemuUpdate(vm) => {
+                let name = vm.name.clone();
+                let r = ctx.data_dir().and_then(|d| QemuRepo::new(d).update(&vm));
+                ok(r, format!("{name} の設定を保存しました"));
+            }
+            ExtCmd::QemuDuplicate(src, dst) => {
+                let r = ctx
+                    .data_dir()
+                    .and_then(|d| QemuRepo::new(d).duplicate(&src, &dst))
+                    .map(|_| ());
+                ok(r, format!("{dst} を作成しました"));
+            }
+            ExtCmd::CtrEdit {
+                name,
+                width,
+                height,
+                dpi,
+                memory_mb,
+            } => {
+                let r = ctx.ctr(&name).and_then(|vm| {
+                    let new = ContainerVm {
+                        width,
+                        height,
+                        dpi,
+                        memory_mb,
+                        ..vm
+                    };
+                    new.validate()?;
+                    let _ = ctx.bridge.disconnect(&new.serial());
+                    ctx.ops_for(&new)?.recreate(&new)?;
+                    ContainerRepo::new(ctx.data_dir()?).save(&new)
+                });
+                ok(
+                    r,
+                    format!("{name} を新しい設定で作り直しました（データは残っています）"),
+                );
             }
             ExtCmd::CtrCreate { job, spec, gen } => {
                 let dl = |state: DlState| {

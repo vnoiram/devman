@@ -591,6 +591,67 @@ impl QemuRepo {
     pub fn is_running(&self, vm: &QemuVm) -> bool {
         qmp::is_running(&vm.qmp_endpoint())
     }
+
+    /// Change memory, CPUs, ISO and adb forwarding of a stopped VM.
+    pub fn update(&self, vm: &QemuVm) -> io::Result<()> {
+        let cur = self.load(&vm.name)?;
+        if self.is_running(&cur) {
+            return Err(err("停止してから変更してください"));
+        }
+        let new = QemuVm {
+            memory_mb: vm.memory_mb,
+            cpus: vm.cpus,
+            iso: vm.iso.clone(),
+            adb_port: vm.adb_port,
+            ..cur
+        };
+        self.save(&new)
+    }
+
+    /// Copy a stopped VM with a managed disk (disk and UEFI variables).
+    /// A VM on an external disk is not copied: two VMs on one disk corrupt it.
+    pub fn duplicate(&self, src: &str, dst: &str) -> io::Result<QemuVm> {
+        let vm = self.load(src)?;
+        if self.is_running(&vm) {
+            return Err(err("停止してから複製してください"));
+        }
+        if matches!(vm.disk, Disk::External(_)) {
+            return Err(err(
+                "既存のディスクを参照している VM は複製できません（同じディスクを 2 台で使うと壊れるため）",
+            ));
+        }
+        let dir = self.vm_dir(dst)?;
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(err(format!("{dst} はすでにあります")))
+            }
+            Err(e) => return Err(e),
+        }
+        let new = QemuVm {
+            name: dst.to_string(),
+            dir: dir.clone(),
+            // The copy would fight over the same port.
+            adb_port: None,
+            ..vm.clone()
+        };
+        let r = (|| -> io::Result<()> {
+            for (from, to) in [
+                (vm.disk_path(), new.disk_path()),
+                (vm.vars_path(), new.vars_path()),
+            ] {
+                if from.is_file() {
+                    std::fs::copy(&from, &to)?;
+                }
+            }
+            self.save(&new)
+        })();
+        if let Err(e) = r {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        Ok(new)
+    }
 }
 
 #[cfg(test)]
@@ -771,6 +832,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["deb", "ext"]
         );
+        // A VM on an external disk is not duplicated; a managed one is.
+        assert!(repo.duplicate("ext", "ext2").is_err());
+        assert!(!repo.root.join("ext2").exists());
+        let copy = repo.duplicate("deb", "deb2").unwrap();
+        assert_eq!(std::fs::read_to_string(copy.disk_path()).unwrap(), "qcow2");
+        assert_eq!(copy.adb_port, None);
+        assert!(repo.duplicate("deb", "deb2").is_err(), "already exists");
+        let mut edit = repo.load("deb2").unwrap();
+        edit.memory_mb = 2048;
+        edit.adb_port = Some(5700);
+        edit.disk = Disk::External(PathBuf::from("/elsewhere"));
+        repo.update(&edit).unwrap();
+        let back = repo.load("deb2").unwrap();
+        assert_eq!((back.memory_mb, back.adb_port), (2048, Some(5700)));
+        assert_eq!(
+            back.disk,
+            Disk::Managed,
+            "the disk is not changed by an edit"
+        );
+        repo.delete("deb2").unwrap();
         repo.delete("ext").unwrap();
         assert!(ext.is_file());
         repo.delete("deb").unwrap();

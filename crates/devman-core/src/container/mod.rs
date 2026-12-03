@@ -692,6 +692,16 @@ impl ContainerOps<'_> {
         self.ensure(vm)
     }
 
+    /// Create the container again from an edited definition (resolution,
+    /// DPI, memory). The data volume is kept.
+    pub fn recreate(&self, vm: &ContainerVm) -> io::Result<()> {
+        let _busy = BusyGuard::take(&vm.id)?;
+        vm.validate()?;
+        self.check_engine(vm)?;
+        self.remove_container(vm)?;
+        self.ensure(vm)
+    }
+
     /// Remove the container; with `with_data`, its volume too.
     pub fn delete(&self, vm: &ContainerVm, with_data: bool) -> io::Result<()> {
         let _busy = BusyGuard::take(&vm.id)?;
@@ -1079,6 +1089,22 @@ pub(crate) mod tests {
             .insert(vm.container(), ("{}".into(), true, String::new()));
         assert!(o.delete(&vm, false).is_err());
         assert!(d.containers.lock().unwrap().contains_key(&vm.container()));
+    }
+
+    #[test]
+    fn recreate_keeps_the_volume() {
+        let d = docker("ENGINE1");
+        let o = ops(&d);
+        let mut vm = sample();
+        // Own id: the busy set is shared with tests running in parallel.
+        vm.id = "abcd1234".into();
+        o.ensure(&vm).unwrap();
+        vm.width = 720;
+        o.recreate(&vm).unwrap();
+        let calls = d.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c.contains("redroid_width=720")));
+        assert!(!calls.iter().any(|c| c.contains("volume rm")));
+        assert!(d.volumes.lock().unwrap().contains_key(&vm.volume()));
     }
 
     #[test]
