@@ -15,8 +15,23 @@ Android SDK の CLI ツール（`emulator` / `adb` / `avdmanager` / `sdkmanager`
 - Wi-Fi ペアリング（`adb pair` / `adb connect`）
 
 ## セットアップ（SDK / JDK / Visual C++ ランタイム）
-不足しているコンポーネントは、アプリ内からライセンスを表示し、コンポーネントごとに個別に同意したうえでダウンロード・導入できます（Visual C++ ランタイムは Windows のみ。署名を検証し、管理者権限の確認のもと `/quiet /norestart` で導入します）。
-インストール先はユーザーデータフォルダ（Windows: `%LOCALAPPDATA%\devman`、Linux: `~/.local/share/devman`）で、管理者権限は不要です。
+不足しているコンポーネントは、アプリ内からライセンスを表示し、コンポーネントごとに個別に同意したうえでダウンロード・導入できます。
+インストール先はユーザーデータフォルダ（Windows: `%LOCALAPPDATA%\devman`、Linux: `~/.local/share/devman`）で、管理者権限は不要です（Visual C++ ランタイムを除く）。
+
+ダウンロードの検証:
+
+| コンポーネント | 取得元 | 検証 |
+|---|---|---|
+| Command-line Tools | `dl.google.com` | Google のリポジトリマニフェスト（同じホスト、HTTPS）の SHA-1。Google はこれ以外に機械可読なハッシュを公開していません |
+| JDK（Eclipse Temurin） | `github.com/adoptium` | `api.adoptium.net` が示す SHA-256 |
+| Visual C++ ランタイム（Windows） | `download.visualstudio.microsoft.com` | Microsoft の winget マニフェスト（`github.com/microsoft/winget-pkgs`）の SHA-256 と Microsoft の署名。検証から管理者権限での実行が終わるまで、ファイルを書き換え不可のまま保持します |
+
+通信は HTTPS のみで、各ダウンロードは公表サイズを上限とします。アーカイブは展開前に全エントリ（パス・リンク先）を検証し、展開後にもリンクが展開先の外を指していないか確認します。
+
+## 設定
+画面右上の「設定…」から変更でき、ユーザーデータフォルダの `settings.json` に保存されます。
+- **動作ログ**（既定: OFF）: 実行した SDK ツールとその出力を `devman.log` に記録します。`adb pair` のペアリングコードは伏せ字にします。環境変数 `DEVMAN_LOG_DIR` を指定した場合は常に記録します。
+- **SDK フォルダの容量上限**（既定: 20 GB、0 で無制限）: 上限を超えるインストールは開始前、または sdkmanager の進捗から超過が分かった時点で中止します。
 
 ## インストーラー（Windows）
 `installer/devman.iss`（Inno Setup）で、ユーザー単位（`%LOCALAPPDATA%\Programs\devman`）のインストーラーを作成できます。CI で成果物として生成されます。
@@ -39,4 +54,5 @@ cargo test -p devman-core
 Apache-2.0
 
 ## ライセンスに関する注意
-GUI に [Slint](https://slint.dev/) を使用しています（GPL-3.0-only / Royalty-Free / 商用のいずれかのライセンスを選択）。配布形態に応じて適切なライセンスを選んでください。
+GUI に [Slint](https://slint.dev/) を使用しています（GPL-3.0-only / Royalty-free / 商用のいずれかのライセンスを選択）。
+Royalty-free License 2.0 では、デスクトップアプリは商用を含め無償で利用できます。条件は Slint の使用を表示すること（本アプリは設定画面に `AboutSlint` を表示）で、組み込み機器は対象外です。

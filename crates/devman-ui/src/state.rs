@@ -4,7 +4,8 @@ use crate::worker::{self, Cmd, DlState, Event, SetupJob};
 use crate::*;
 use devman_core::avd::android_version;
 use devman_core::bridge::DeviceDefinition;
-use devman_core::installer::{self, JdkPackage, Manifest};
+use devman_core::installer::{self, JdkPackage, Manifest, VcRedistPackage};
+use devman_core::settings::{self as cfg, Settings};
 use devman_core::{
     api_label, format_size, AdbDevice, DeviceBridge, DeviceProps, DeviceState, FormFactor,
     LaunchOptions, SystemImage, VirtualDevice,
@@ -163,8 +164,11 @@ struct LogCtx {
 
 struct SetupCtx {
     win: SetupDialog,
-    info: Option<(Option<Manifest>, Option<JdkPackage>)>,
-    needs_vc: bool,
+    info: Option<(
+        Option<Manifest>,
+        Option<JdkPackage>,
+        Option<VcRedistPackage>,
+    )>,
     log: Vec<String>,
 }
 
@@ -213,6 +217,13 @@ pub struct State {
     next_job: u64,
     setup: Option<SetupCtx>,
     wizard: Option<WizardCtx>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    /// Where `devman.log` goes when logging is on.
+    log_file: Option<PathBuf>,
+    /// Logging forced on by `DEVMAN_LOG_DIR` (debug launchers).
+    log_forced: bool,
+    settings_win: Option<SettingsDialog>,
 }
 
 fn java_missing_for(env: &Env) -> bool {
@@ -262,7 +273,39 @@ impl State {
             next_job: 1,
             setup: None,
             wizard: None,
+            settings: Settings::default(),
+            settings_path: None,
+            log_file: None,
+            log_forced: false,
+            settings_win: None,
         }
+    }
+
+    /// Use the saved settings and apply them to the runner and bridge.
+    pub fn configure(
+        &mut self,
+        settings: Settings,
+        settings_path: Option<PathBuf>,
+        log_file: PathBuf,
+        log_forced: bool,
+    ) {
+        self.settings = settings;
+        self.settings_path = settings_path;
+        self.log_file = Some(log_file);
+        self.log_forced = log_forced;
+        self.apply_settings();
+    }
+
+    fn logging_on(&self) -> bool {
+        self.settings.log_enabled || self.log_forced
+    }
+
+    fn apply_settings(&self) {
+        let on = self.logging_on();
+        self.runner
+            .set_log_file(self.log_file.clone().filter(|_| on));
+        self.bridge.set_raw_logs(on);
+        self.bridge.set_size_limit(self.settings.sdk_limit_bytes());
     }
 
     fn send(&self, cmd: Cmd) {
@@ -567,6 +610,10 @@ pub fn wire(ui: &MainWindow, st: &Shared) {
             }
         }
     });
+    ui.on_open_settings({
+        let st = st.clone();
+        move || open_settings(&st)
+    });
     ui.on_open_setup({
         let (weak, st) = (ui.as_weak(), st.clone());
         move || {
@@ -590,17 +637,14 @@ fn more_action(ui: &MainWindow, st: &Shared, name: &str, action: &str) {
         "disk" => {
             let dir = st.borrow().avd(name).map(|v| v.avd.dir.clone());
             if let Some(dir) = dir {
-                let prog = if cfg!(windows) {
-                    "explorer"
-                } else {
-                    "xdg-open"
-                };
                 use devman_core::CommandRunner;
-                if let Err(e) = st.borrow().runner.spawn_detached(
-                    std::path::Path::new(prog),
-                    &[dir.display().to_string()],
-                    None,
-                ) {
+                // Absolute path: never a same-named program found through PATH.
+                let r = devman_core::syspath::folder_opener().and_then(|prog| {
+                    st.borrow()
+                        .runner
+                        .spawn_detached(&prog, &[dir.display().to_string()], None)
+                });
+                if let Err(e) = r {
                     set_status(ui, format!("エラー: フォルダを開けません: {e}"));
                 }
             }
@@ -745,7 +789,7 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             st.borrow_mut().props.insert(serial, p);
             ui.set_phys(model(phys_rows(&st.borrow())));
         }
-        Event::SetupInfo { manifest, jdk } => setup_info(st, manifest, jdk),
+        Event::SetupInfo { manifest, jdk, vc } => setup_info(st, manifest, jdk, vc),
         Event::SetupProgress { label, done, total } => {
             if let Some(sc) = &st.borrow().setup {
                 let frac = total
@@ -770,6 +814,12 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
                 sc.win
                     .set_progress_label(ss(sc.log.last().cloned().unwrap_or_default()));
                 sc.win.set_log(ss(sc.log.join("\n")));
+            }
+        }
+        Event::SdkUsage(used) => {
+            let s = st.borrow();
+            if let Some(w) = &s.settings_win {
+                w.set_usage(ss(usage_text(used, s.settings.sdk_limit_bytes())));
             }
         }
         Event::SetupDone(res) => {
@@ -1103,6 +1153,121 @@ fn open_log(st: &Shared, name: &str) {
     st.borrow_mut().log = Some(LogCtx { win });
 }
 
+// -------------------------------------------------------------------- settings
+
+/// Files written while logging is on.
+fn log_files(st: &State) -> Vec<PathBuf> {
+    let mut v = vec![st.bridge.log_dir.join("sdkmanager-list.log")];
+    if let Some(f) = &st.log_file {
+        v.push(f.clone());
+        v.push(f.with_extension("log.1"));
+    }
+    v
+}
+
+/// `"20"` → 20; empty means unlimited (0).
+fn parse_limit(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if t.is_empty() {
+        Some(0)
+    } else {
+        t.parse().ok()
+    }
+}
+
+fn open_settings(st: &Shared) {
+    if let Some(w) = &st.borrow().settings_win {
+        let _ = w.show();
+        return;
+    }
+    let win = SettingsDialog::new().expect("dialog");
+    {
+        let s = st.borrow();
+        win.set_log_enabled(s.settings.log_enabled);
+        win.set_log_forced(s.log_forced);
+        win.set_log_path(ss(s
+            .log_file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()));
+        win.set_limit_text(ss(s.settings.sdk_limit_gib.to_string()));
+        win.set_sdk_path(ss(s
+            .bridge
+            .diag
+            .sdk
+            .as_ref()
+            .map(|l| l.path.display().to_string())
+            .unwrap_or_default()));
+    }
+    win.on_save({
+        let (st, weak) = (st.clone(), win.as_weak());
+        move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(limit) = parse_limit(&w.get_limit_text()) else {
+                w.set_error(ss(
+                    "容量上限は GB 単位の整数で入力してください（0 または空欄で無制限）",
+                ));
+                return;
+            };
+            let new = Settings {
+                log_enabled: w.get_log_enabled(),
+                sdk_limit_gib: limit,
+            };
+            let mut s = st.borrow_mut();
+            if let Some(path) = &s.settings_path {
+                if let Err(e) = new.save(path) {
+                    w.set_error(ss(format!("設定を保存できません: {e}")));
+                    return;
+                }
+            }
+            s.settings = new;
+            s.apply_settings();
+            let _ = w.hide();
+            s.settings_win = None;
+        }
+    });
+    win.on_delete_logs({
+        let (st, weak) = (st.clone(), win.as_weak());
+        move || {
+            let Some(w) = weak.upgrade() else { return };
+            let mut failed = vec![];
+            for f in log_files(&st.borrow()) {
+                match std::fs::remove_file(&f) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => failed.push(format!("{}: {e}", f.display())),
+                }
+            }
+            if failed.is_empty() {
+                w.set_error(ss(""));
+                w.set_notice(ss("ログを削除しました"));
+            } else {
+                w.set_error(ss(format!("削除できませんでした: {}", failed.join(", "))));
+            }
+        }
+    });
+    win.on_cancel({
+        let st = st.clone();
+        move || {
+            if let Some(w) = st.borrow_mut().settings_win.take() {
+                let _ = w.hide();
+            }
+        }
+    });
+    win.set_usage(ss("計測中…"));
+    let _ = win.show();
+    st.borrow_mut().settings_win = Some(win);
+    st.borrow().send(Cmd::MeasureSdk);
+}
+
+/// Text for the settings dialog: current SDK folder size against the limit.
+fn usage_text(used: u64, limit: Option<u64>) -> String {
+    match limit {
+        Some(l) => format!("{} / {}", cfg::gib(used), cfg::gib(l)),
+        None => format!("{}（無制限）", cfg::gib(used)),
+    }
+}
+
 // ----------------------------------------------------------------------- setup
 
 fn needs_sdk(st: &State) -> bool {
@@ -1143,14 +1308,15 @@ fn open_setup(_ui: &MainWindow, st: &Shared, force: bool) {
             };
             let runner = s.runner.clone();
             let tx = s.tx.clone();
+            let size_limit = s.settings.sdk_limit_bytes();
             if let Some(sc) = &mut s.setup {
-                let Some((manifest, jdk)) = sc.info.clone() else {
+                let Some((manifest, jdk, vc)) = sc.info.clone() else {
                     return;
                 };
                 // Each component's license must have been accepted individually.
                 let ok = (manifest.is_none() || sc.win.get_sdk_accepted())
                     && (jdk.is_none() || sc.win.get_jdk_accepted())
-                    && (!sc.needs_vc || sc.win.get_vc_accepted());
+                    && (vc.is_none() || sc.win.get_vc_accepted());
                 if !ok {
                     return;
                 }
@@ -1161,9 +1327,10 @@ fn open_setup(_ui: &MainWindow, st: &Shared, force: bool) {
                         runner,
                         manifest,
                         jdk,
-                        vcredist: sc.needs_vc,
+                        vcredist: vc,
                         sdk_root,
                         jdk_dir,
+                        size_limit,
                     },
                     tx,
                 );
@@ -1182,13 +1349,21 @@ fn open_setup(_ui: &MainWindow, st: &Shared, force: bool) {
     st.borrow_mut().setup = Some(SetupCtx {
         win,
         info: None,
-        needs_vc: need_vc,
         log: vec![],
     });
-    st.borrow().send(Cmd::FetchSetupInfo { need_sdk, need_jdk });
+    st.borrow().send(Cmd::FetchSetupInfo {
+        need_sdk,
+        need_jdk,
+        need_vc,
+    });
 }
 
-fn setup_info(st: &Shared, manifest: Option<Manifest>, jdk: Option<JdkPackage>) {
+fn setup_info(
+    st: &Shared,
+    manifest: Option<Manifest>,
+    jdk: Option<JdkPackage>,
+    vc: Option<VcRedistPackage>,
+) {
     let mut s = st.borrow_mut();
     let Some(sc) = &mut s.setup else { return };
     let mb = |n: u64| n as f64 / 1_048_576.0;
@@ -1211,7 +1386,14 @@ fn setup_info(st: &Shared, manifest: Option<Manifest>, jdk: Option<JdkPackage>) 
         )));
         sc.win.set_jdk_license(ss(installer::JDK_NOTICE));
     }
-    sc.info = Some((manifest, jdk));
+    sc.win.set_needs_vc(vc.is_some());
+    if let Some(v) = &vc {
+        sc.win.set_vc_summary(ss(format!(
+            "{}（Android SDK の adb / emulator に必要）",
+            v.version
+        )));
+    }
+    sc.info = Some((manifest, jdk, vc));
 }
 
 // ---------------------------------------------------------------------- wizard
@@ -1567,6 +1749,49 @@ mod tests {
     }
 
     #[test]
+    fn settings_dialog_saves_and_applies() {
+        let (ui, st, _rx) = setup();
+        let dir = std::env::temp_dir().join(format!("devman-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(Settings::FILE_NAME);
+        let log = dir.join("logs").join("devman.log");
+        st.borrow_mut()
+            .configure(Settings::default(), Some(path.clone()), log.clone(), false);
+        assert_eq!(st.borrow().bridge.size_limit(), Some(20 << 30));
+
+        open_settings(&st);
+        let w = st.borrow().settings_win.as_ref().unwrap().clone_strong();
+        assert!(!w.get_log_enabled());
+        assert_eq!(w.get_limit_text(), "20");
+        handle_event(&ui, &st, Event::SdkUsage(1 << 30));
+        assert_eq!(w.get_usage(), "1.0 GB / 20.0 GB");
+
+        // Invalid input is refused and nothing is written.
+        w.set_limit_text("abc".into());
+        w.invoke_save();
+        assert!(!w.get_error().is_empty() && !path.exists());
+
+        w.set_log_enabled(true);
+        w.set_limit_text("5".into());
+        w.invoke_save();
+        assert!(st.borrow().settings_win.is_none());
+        let saved = Settings::load(&path);
+        assert!(saved.log_enabled && saved.sdk_limit_gib == 5);
+        assert_eq!(st.borrow().bridge.size_limit(), Some(5 << 30));
+
+        // Saved logs can be removed from the dialog.
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "x").unwrap();
+        open_settings(&st);
+        let w = st.borrow().settings_win.as_ref().unwrap().clone_strong();
+        w.invoke_delete_logs();
+        assert!(!log.exists() && w.get_error().is_empty());
+        w.invoke_cancel();
+        assert!(st.borrow().settings_win.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn double_click_detection() {
         let mut last = None;
         assert!(!double_click(&mut last, 3));
@@ -1677,6 +1902,7 @@ mod tests {
             Event::SetupInfo {
                 manifest: Some(manifest),
                 jdk: None,
+                vc: None,
             },
         );
         let s = st.borrow();
@@ -1843,9 +2069,32 @@ mod snapshot {
             Event::SetupInfo {
                 manifest: Some(manifest),
                 jdk: Some(jdk),
+                vc: None,
             },
         );
         let wins = WINDOWS.with(|l| l.borrow().clone());
         save(&dir, "setup", wins.last().unwrap(), 760, 700);
+
+        ui.invoke_open_settings();
+        handle_event(&ui, &st, Event::SdkUsage(3 << 30));
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "settings", wins.last().unwrap(), 560, 600);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::{parse_limit, usage_text};
+
+    #[test]
+    fn limit_input_and_usage() {
+        assert_eq!(parse_limit(" 20 "), Some(20));
+        assert_eq!(parse_limit(""), Some(0));
+        assert_eq!(parse_limit("0"), Some(0));
+        assert_eq!(parse_limit("-1"), None);
+        assert_eq!(parse_limit("1.5"), None);
+        let gib = 1u64 << 30;
+        assert_eq!(usage_text(gib / 2, Some(20 * gib)), "0.5 GB / 20.0 GB");
+        assert_eq!(usage_text(gib, None), "1.0 GB（無制限）");
     }
 }

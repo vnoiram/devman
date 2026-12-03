@@ -5,6 +5,7 @@ mod worker;
 
 slint::include_modules!();
 
+use devman_core::settings::Settings;
 use devman_core::{Diagnostics, Env, SdkBridge, SystemRunner};
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -53,14 +54,28 @@ fn main() -> Result<(), slint::PlatformError> {
             .and_then(|d| devman_core::installer::local_java_home(&d)),
     );
     let logs = log_dir(home);
-    // Full record of every SDK tool invocation, for troubleshooting.
-    runner.set_log_file(Some(logs.join("devman.log")));
-    eprintln!("log: {}", logs.join("devman.log").display());
+    let log_file = logs.join("devman.log");
+    // A debug launcher that sets DEVMAN_LOG_DIR wants the log regardless of settings.
+    let log_forced = std::env::var_os("DEVMAN_LOG_DIR").is_some();
+    let settings_path = env
+        .bundled_sdk_dir()
+        .and_then(|p| p.parent())
+        .map(|d| d.join(Settings::FILE_NAME));
+    let settings = settings_path
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
     let bridge = Arc::new(SdkBridge::new(diag, logs, runner.clone()));
 
     let ui = MainWindow::new()?;
     let (tx, rx) = channel();
     let st = Rc::new(RefCell::new(state::State::new(bridge, runner, env, tx)));
+    // Tool log (every SDK tool invocation) only when turned on in the settings.
+    st.borrow_mut()
+        .configure(settings, settings_path, log_file.clone(), log_forced);
+    if settings.log_enabled || log_forced {
+        eprintln!("log: {}", log_file.display());
+    }
     state::wire(&ui, &st);
     state::sync_diagnostics(&ui, &st.borrow());
     eprintln!("{}", ui.get_diag_text());

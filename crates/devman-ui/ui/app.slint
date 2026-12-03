@@ -1,4 +1,4 @@
-import { Button, LineEdit, ComboBox, TabWidget, ListView, CheckBox, TextEdit, ProgressIndicator, ScrollView, Palette } from "std-widgets.slint";
+import { Button, LineEdit, ComboBox, TabWidget, ListView, CheckBox, TextEdit, ProgressIndicator, ScrollView, Palette, AboutSlint } from "std-widgets.slint";
 
 export struct VmRow {
     name: string,
@@ -109,6 +109,7 @@ export component MainWindow inherits Window {
 
     callback open-setup();
     callback open-resetup();
+    callback open-settings();
     callback create-device();
     callback refresh();
     callback filter-changed(int);
@@ -160,6 +161,7 @@ export component MainWindow inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
             Button { text: "セットアップ / 再セットアップ…"; clicked => { root.open-resetup(); } }
+            Button { text: "設定…"; clicked => { root.open-settings(); } }
         }
         if root.diag-open: Text {
             text: root.diag-text;
@@ -624,6 +626,79 @@ export component DownloadDialog inherits Window {
         HorizontalLayout {
             alignment: end;
             Button { text: root.all-finished ? "閉じる" : "バックグラウンドで続行"; clicked => { root.dismiss(); } }
+        }
+    }
+}
+
+export component SettingsDialog inherits Window {
+    title: "設定";
+    default-font-family: Style.font;
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 560px;
+    preferred-height: 600px;
+    in property <bool> log-forced;
+    in property <string> log-path;
+    in property <string> sdk-path;
+    in property <string> usage;
+    in property <string> error;
+    in property <string> notice;
+    in-out property <bool> log-enabled;
+    in-out property <string> limit-text;
+    callback save();
+    callback delete-logs();
+    callback cancel();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: "設定"; font-size: 18px; font-weight: 700; }
+
+        Text { text: "ログ"; font-weight: 700; }
+        CheckBox {
+            text: "動作ログ（実行した SDK ツールとその出力）をファイルに保存する";
+            checked <=> root.log-enabled;
+        }
+        Text {
+            text: "保存先: " + root.log-path + "\nトラブル調査用です。ペアリングコードは伏せて記録されますが、端末名やパスなどが含まれます。";
+            wrap: word-wrap;
+            font-size: 12px;
+            color: Palette.foreground.with-alpha(0.7);
+        }
+        if root.log-forced: Text {
+            text: "環境変数 DEVMAN_LOG_DIR が設定されているため、この設定に関わらず記録されます。";
+            wrap: word-wrap;
+            color: Style.warn;
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button { text: "保存済みのログを削除"; clicked => { root.delete-logs(); } }
+        }
+
+        Rectangle { height: 1px; background: Style.line; }
+        Text { text: "SDK フォルダの容量上限"; font-weight: 700; }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { text <=> root.limit-text; width: 120px; input-type: number; }
+            Text { text: "GB（0 または空欄で無制限）"; vertical-alignment: center; }
+        }
+        Text {
+            text: "SDK: " + root.sdk-path + "\n使用量: " + root.usage + "\n上限を超えるダウンロード / インストールは開始前または途中で中止します。";
+            wrap: word-wrap;
+            font-size: 12px;
+            color: Palette.foreground.with-alpha(0.7);
+        }
+
+        if root.error != "": Text { text: root.error; color: Style.err; wrap: word-wrap; }
+        if root.notice != "": Text { text: root.notice; wrap: word-wrap; }
+
+        Rectangle { height: 1px; background: Style.line; }
+        // Required by the Slint Royalty-free license: disclose that Slint is used.
+        AboutSlint { max-height: 120px; }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            Button { text: "キャンセル"; clicked => { root.cancel(); } }
+            Button { text: "保存"; primary: true; clicked => { root.save(); } }
         }
     }
 }

@@ -32,6 +32,27 @@ pub trait CommandRunner: Send + Sync {
         args: &[String],
         on_line: &mut dyn FnMut(&str),
     ) -> io::Result<i32>;
+    /// Like `run_streaming`, but `on_line` returning `false` stops the child.
+    /// A stopped run fails with `ErrorKind::Interrupted`. The default
+    /// implementation cannot stop the child and only reports the stop after it exits.
+    fn run_streaming_until(
+        &self,
+        program: &Path,
+        args: &[String],
+        on_line: &mut dyn FnMut(&str) -> bool,
+    ) -> io::Result<i32> {
+        let mut stopped = false;
+        let code = self.run_streaming(program, args, &mut |l| {
+            if !stopped && !on_line(l) {
+                stopped = true;
+            }
+        })?;
+        if stopped {
+            Err(stopped_error())
+        } else {
+            Ok(code)
+        }
+    }
     /// Start detached; the child must survive this process. Output goes to
     /// `log` (truncated) when given, otherwise is discarded.
     fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>)
@@ -96,6 +117,48 @@ fn no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
 
+/// Stop the child and everything it started: on Windows `sdkmanager.bat`
+/// runs Java as a grandchild that would otherwise keep running.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    if let Ok(tk) = crate::syspath::taskkill() {
+        let mut cmd = Command::new(tk);
+        cmd.args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        no_window(&mut cmd);
+        if cmd.status().is_ok_and(|s| s.success()) {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+fn stopped_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "中止しました")
+}
+
+/// Command line as written to the log, with secrets masked
+/// (the pairing code of `adb pair <host:port> <code>`).
+fn loggable_command(program: &Path, args: &[String]) -> String {
+    let is_adb = program
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("adb"));
+    let shown: Vec<&str> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if is_adb && i >= 2 && args.first().is_some_and(|c| c == "pair") {
+                "******"
+            } else {
+                a.as_str()
+            }
+        })
+        .collect();
+    format!("{} {}", program.display(), shown.join(" "))
+}
+
 /// Progress-bar updates (`... 42% ... ETA: 3s`) arrive many times per second;
 /// logging each would push useful lines out of the size-limited log.
 fn is_progress_tick(line: &str) -> bool {
@@ -130,9 +193,8 @@ impl CommandRunner for SystemRunner {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         };
         self.log(&format!(
-            "$ {} {}\n[exit {}]\n--- stdout ---\n{}\n--- stderr ---\n{}\n\n",
-            program.display(),
-            args.join(" "),
+            "$ {}\n[exit {}]\n--- stdout ---\n{}\n--- stderr ---\n{}\n\n",
+            loggable_command(program, args),
             result.status,
             result.stdout.trim_end(),
             result.stderr.trim_end()
@@ -145,6 +207,18 @@ impl CommandRunner for SystemRunner {
         program: &Path,
         args: &[String],
         on_line: &mut dyn FnMut(&str),
+    ) -> io::Result<i32> {
+        self.run_streaming_until(program, args, &mut |l| {
+            on_line(l);
+            true
+        })
+    }
+
+    fn run_streaming_until(
+        &self,
+        program: &Path,
+        args: &[String],
+        on_line: &mut dyn FnMut(&str) -> bool,
     ) -> io::Result<i32> {
         use std::io::Read;
         let mut cmd = Command::new(program);
@@ -178,15 +252,23 @@ impl CommandRunner for SystemRunner {
             }));
         }
         drop(tx);
-        self.log(&format!("$ {} {}\n", program.display(), args.join(" ")));
+        self.log(&format!("$ {}\n", loggable_command(program, args)));
         let mut pending = Vec::new();
+        let mut stopped = false;
+        let mut emit = |line: &str, stopped: &mut bool| {
+            log_progress_line(self, line);
+            if !*stopped && !on_line(line) {
+                *stopped = true;
+                // Closing the pipes ends the reader threads and the loop below.
+                kill_tree(&mut child);
+            }
+        };
         for chunk in rx {
             for b in chunk {
                 if b == b'\n' || b == b'\r' {
                     if !pending.is_empty() {
                         let line = String::from_utf8_lossy(&pending).trim().to_string();
-                        log_progress_line(self, &line);
-                        on_line(&line);
+                        emit(&line, &mut stopped);
                         pending.clear();
                     }
                 } else {
@@ -196,13 +278,17 @@ impl CommandRunner for SystemRunner {
         }
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending).trim().to_string();
-            log_progress_line(self, &line);
-            on_line(&line);
+            emit(&line, &mut stopped);
         }
+        drop(emit);
         for h in handles {
             let _ = h.join();
         }
         let code = child.wait()?.code().unwrap_or(-1);
+        if stopped {
+            self.log("[stopped]\n\n");
+            return Err(stopped_error());
+        }
         self.log(&format!("[exit {code}]\n\n"));
         Ok(code)
     }
@@ -290,6 +376,60 @@ mod log_tests {
                 && text.contains("line1")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn stopping_kills_the_child_and_reports_it() {
+        let r = SystemRunner::default();
+        let start = std::time::Instant::now();
+        let mut lines = 0;
+        let e = r
+            .run_streaming_until(
+                Path::new("/bin/sh"),
+                &["-c".into(), "echo one; echo two; exec sleep 30".into()],
+                &mut |_| {
+                    lines += 1;
+                    false
+                },
+            )
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(lines, 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let code = r
+            .run_streaming_until(
+                Path::new("/bin/sh"),
+                &["-c".into(), "echo x; exit 4".into()],
+                &mut |_| true,
+            )
+            .unwrap();
+        assert_eq!(code, 4);
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::loggable_command;
+    use std::path::Path;
+
+    #[test]
+    fn pairing_code_is_not_logged() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let line = loggable_command(
+            Path::new("/sdk/platform-tools/adb"),
+            &a(&["pair", "192.0.2.1:37000", "123456"]),
+        );
+        assert!(!line.contains("123456") && line.contains("192.0.2.1:37000"));
+        let win = loggable_command(Path::new("adb.exe"), &a(&["pair", "h:1", "987654"]));
+        assert!(!win.contains("987654"));
+        assert!(
+            loggable_command(Path::new("adb"), &a(&["connect", "h:1"])).ends_with("connect h:1")
+        );
     }
 }
 

@@ -2,7 +2,9 @@
 
 use devman_core::bridge::DeviceDefinition;
 use devman_core::cache;
-use devman_core::installer::{self, JdkPackage, Manifest, SdkInstaller, UreqDownloader};
+use devman_core::installer::{
+    self, JdkPackage, Manifest, SdkInstaller, UreqDownloader, VcRedistPackage,
+};
 use devman_core::SystemRunner;
 use devman_core::{
     AdbDevice, AvdRepository, DeviceBridge, ImageCatalog, LaunchOptions, SdkBridge, SystemImage,
@@ -37,9 +39,11 @@ pub enum Cmd {
     InstallImage(String),
     Pair(String, String),
     Connect(String),
+    MeasureSdk,
     FetchSetupInfo {
         need_sdk: bool,
         need_jdk: bool,
+        need_vc: bool,
     },
 }
 
@@ -72,6 +76,7 @@ pub enum Event {
     SetupInfo {
         manifest: Option<Manifest>,
         jdk: Option<JdkPackage>,
+        vc: Option<VcRedistPackage>,
     },
     SetupProgress {
         label: String,
@@ -80,6 +85,8 @@ pub enum Event {
     },
     SetupLog(String),
     SetupDone(Result<(), String>),
+    /// Current SDK folder size in bytes (for the settings dialog).
+    SdkUsage(u64),
     /// Popup state while a system image is downloaded and the AVD created.
     Download {
         job: u64,
@@ -350,7 +357,11 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 Ok(m) => send(Event::Status(m)),
                 Err(e) => send(Event::Error(e.to_string())),
             },
-            Cmd::FetchSetupInfo { need_sdk, need_jdk } => {
+            Cmd::FetchSetupInfo {
+                need_sdk,
+                need_jdk,
+                need_vc,
+            } => {
                 let http = UreqDownloader;
                 let manifest = if need_sdk {
                     installer::fetch_manifest(&http).map(Some)
@@ -362,9 +373,21 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 } else {
                     Ok(None)
                 };
-                match (manifest, jdk) {
-                    (Ok(manifest), Ok(jdk)) => send(Event::SetupInfo { manifest, jdk }),
-                    (Err(e), _) | (_, Err(e)) => send(Event::Error(e.to_string())),
+                let vc = if need_vc {
+                    installer::fetch_vcredist(&http).map(Some)
+                } else {
+                    Ok(None)
+                };
+                match (manifest, jdk, vc) {
+                    (Ok(manifest), Ok(jdk), Ok(vc)) => send(Event::SetupInfo { manifest, jdk, vc }),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        send(Event::Error(e.to_string()))
+                    }
+                }
+            }
+            Cmd::MeasureSdk => {
+                if let Some(sdk) = &bridge.diag.sdk {
+                    send(Event::SdkUsage(devman_core::settings::dir_size(&sdk.path)));
                 }
             }
             Cmd::Connect(hp) => match bridge.connect(&hp) {
@@ -381,9 +404,11 @@ pub struct SetupJob {
     pub manifest: Option<Manifest>,
     pub jdk: Option<JdkPackage>,
     /// Install the Visual C++ runtime (Windows).
-    pub vcredist: bool,
+    pub vcredist: Option<VcRedistPackage>,
     pub sdk_root: PathBuf,
     pub jdk_dir: PathBuf,
+    /// Upper bound for the SDK folder in bytes (`None` = unlimited).
+    pub size_limit: Option<u64>,
 }
 
 /// Install the requested components. Call only after the user accepted each
@@ -405,7 +430,7 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
             }
         };
         let res = (|| -> std::io::Result<()> {
-            if job.vcredist {
+            if let Some(vc) = &job.vcredist {
                 send(Event::SetupLog("Visual C++ ランタイムをダウンロード中…（インストール時に管理者権限の確認が出ます）".into()));
                 let work = job
                     .sdk_root
@@ -415,6 +440,7 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
                 installer::install_vcredist(
                     &http,
                     &*job.runner,
+                    vc,
                     &work,
                     &mut progress("Visual C++ ランタイム"),
                     &mut |m| send(Event::SetupLog(m.to_string())),
@@ -441,6 +467,7 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
                     http: &http,
                     runner: &*job.runner,
                     root: job.sdk_root.clone(),
+                    size_limit: job.size_limit,
                 };
                 send(Event::SetupLog(
                     "Command-line Tools をダウンロード中…".into(),

@@ -10,6 +10,7 @@ use crate::sdk::{Diagnostics, Tool};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 fn err(msg: impl Into<String>) -> io::Error {
@@ -225,6 +226,10 @@ pub struct SdkBridge {
     pub avd_home: AvdHome,
     pub log_dir: PathBuf,
     runner: Arc<dyn CommandRunner>,
+    /// SDK folder limit in bytes, 0 = unlimited. Shared with rebuilt bridges.
+    size_limit: Arc<AtomicU64>,
+    /// Keep raw tool output (e.g. `sdkmanager --list`) in `log_dir`.
+    raw_logs: Arc<AtomicBool>,
 }
 
 impl SdkBridge {
@@ -235,12 +240,31 @@ impl SdkBridge {
             avd_home,
             log_dir,
             runner,
+            size_limit: Arc::default(),
+            raw_logs: Arc::default(),
         }
     }
 
     /// Same configuration with fresh diagnostics (e.g. after installing the SDK).
     pub fn rebuild(&self, diag: Diagnostics) -> Self {
-        Self::new(diag, self.log_dir.clone(), self.runner.clone())
+        Self {
+            size_limit: self.size_limit.clone(),
+            raw_logs: self.raw_logs.clone(),
+            ..Self::new(diag, self.log_dir.clone(), self.runner.clone())
+        }
+    }
+
+    /// Upper bound for the SDK folder in bytes (`None` = unlimited).
+    pub fn set_size_limit(&self, limit: Option<u64>) {
+        self.size_limit.store(limit.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn size_limit(&self) -> Option<u64> {
+        Some(self.size_limit.load(Ordering::Relaxed)).filter(|&l| l > 0)
+    }
+
+    pub fn set_raw_logs(&self, on: bool) {
+        self.raw_logs.store(on, Ordering::Relaxed);
     }
 
     fn tool(&self, tool: Tool) -> io::Result<&Path> {
@@ -465,9 +489,11 @@ impl SdkBridge {
             all.push('\n');
             on_line(l);
         })?;
-        // Keep the raw output for diagnosing parse problems.
-        let _ = std::fs::create_dir_all(&self.log_dir);
-        let _ = std::fs::write(self.log_dir.join("sdkmanager-list.log"), &all);
+        // Keep the raw output for diagnosing parse problems (only with logging on).
+        if self.raw_logs.load(Ordering::Relaxed) {
+            let _ = std::fs::create_dir_all(&self.log_dir);
+            let _ = std::fs::write(self.log_dir.join("sdkmanager-list.log"), &all);
+        }
         if code != 0 {
             let last = all
                 .lines()
@@ -493,16 +519,20 @@ impl ImageCatalog for SdkBridge {
             return Err(err("system image 以外はインストールできません"));
         }
         let tool = self.tool(Tool::SdkManager)?;
-        let code = self
-            .runner
-            .run_streaming(tool, &[package.to_string()], on_line)?;
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(err(format!(
-                "sdkmanager が終了コード {code} で失敗しました"
-            )))
-        }
+        let sdk_root = self
+            .diag
+            .sdk
+            .as_ref()
+            .map(|s| s.path.clone())
+            .ok_or_else(|| err("SDK が見つかりません"))?;
+        crate::installer::run_sdkmanager_limited(
+            &*self.runner,
+            tool,
+            &sdk_root,
+            &[package.to_string()],
+            self.size_limit(),
+            on_line,
+        )
     }
 }
 

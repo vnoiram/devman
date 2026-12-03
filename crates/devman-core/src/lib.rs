@@ -8,6 +8,8 @@ pub mod ini;
 pub mod installer;
 pub mod runner;
 pub mod sdk;
+pub mod settings;
+pub mod syspath;
 
 pub use adb::{parse_adb_devices, AdbDevice, DeviceState};
 pub use avd::{api_label, format_size, Avd, AvdHome, FormFactor};
