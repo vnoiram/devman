@@ -1031,7 +1031,11 @@ pub(crate) mod tests {
     fn wipe_recreates_and_recovers() {
         let d = docker("ENGINE1");
         let o = ops(&d);
-        let vm = sample();
+        // Own id: the busy set is shared with tests running in parallel.
+        let vm = ContainerVm {
+            id: "11110000".into(),
+            ..sample()
+        };
         o.ensure(&vm).unwrap();
         o.stop(&vm).unwrap();
         assert_eq!(o.status(&vm), Some(false));
@@ -1074,7 +1078,11 @@ pub(crate) mod tests {
     fn delete_keeps_or_removes_data() {
         let d = docker("ENGINE1");
         let o = ops(&d);
-        let vm = sample();
+        // Own id: the busy set is shared with tests running in parallel.
+        let vm = ContainerVm {
+            id: "22220000".into(),
+            ..sample()
+        };
         o.ensure(&vm).unwrap();
         o.delete(&vm, false).unwrap();
         assert!(d.containers.lock().unwrap().is_empty());

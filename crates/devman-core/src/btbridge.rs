@@ -717,8 +717,13 @@ mod tests {
         env
     }
 
+    /// Tests that wait for a port: a bridge listening in one test must not
+    /// make another test's port look ready.
+    static PORTS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn manager_assigns_each_dongle_once() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let d = tmp("mgr");
         let env = fake_env(&d);
         let r = FakeBridge::default();
@@ -743,6 +748,7 @@ mod tests {
 
     #[test]
     fn bridge_that_never_listens_releases_the_dongle() {
+        let _ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         let d = tmp("fail");
         let env = fake_env(&d);
         let r = FakeBridge {
