@@ -11,6 +11,9 @@ pub mod sdk;
 
 pub use adb::{parse_adb_devices, AdbDevice, DeviceState};
 pub use avd::{api_label, format_size, Avd, AvdHome, FormFactor};
-pub use bridge::{AvdRepository, DeviceBridge, DeviceDefinition, DeviceProps, ImageCatalog, LaunchOptions, SdkBridge, SystemImage, VirtualDevice};
+pub use bridge::{
+    AvdRepository, DeviceBridge, DeviceDefinition, DeviceProps, ImageCatalog, LaunchOptions,
+    SdkBridge, SystemImage, VirtualDevice,
+};
 pub use runner::{CommandRunner, Output, SystemRunner};
 pub use sdk::{Diagnostics, Env, SdkLocation, ToolStatus};

@@ -19,7 +19,12 @@ fn err(msg: impl Into<String>) -> io::Error {
 pub trait Downloader: Send + Sync {
     fn get_text(&self, url: &str) -> io::Result<String>;
     /// Download to `dest`, reporting `(downloaded, total)` bytes.
-    fn download(&self, url: &str, dest: &Path, on_progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()>;
+    fn download(
+        &self,
+        url: &str,
+        dest: &Path,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> io::Result<()>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -34,12 +39,26 @@ fn agent() -> ureq::Agent {
 
 impl Downloader for UreqDownloader {
     fn get_text(&self, url: &str) -> io::Result<String> {
-        agent().get(url).call().map_err(|e| err(format!("取得失敗: {e}")))?.into_string()
+        agent()
+            .get(url)
+            .call()
+            .map_err(|e| err(format!("取得失敗: {e}")))?
+            .into_string()
     }
 
-    fn download(&self, url: &str, dest: &Path, on_progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()> {
-        let resp = agent().get(url).call().map_err(|e| err(format!("ダウンロード失敗: {e}")))?;
-        let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok());
+    fn download(
+        &self,
+        url: &str,
+        dest: &Path,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> io::Result<()> {
+        let resp = agent()
+            .get(url)
+            .call()
+            .map_err(|e| err(format!("ダウンロード失敗: {e}")))?;
+        let total = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok());
         let mut reader = resp.into_reader();
         let mut file = fs::File::create(dest)?;
         let mut buf = vec![0u8; 64 * 1024];
@@ -99,30 +118,49 @@ fn tag<'a>(s: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Parse the license text and the `cmdline-tools;latest` archive for `host`.
 pub fn parse_manifest(xml: &str, host: &str) -> io::Result<Manifest> {
     let lic_start = format!("<license id=\"{LICENSE_ID}\"");
-    let lic = xml.find(&lic_start).ok_or_else(|| err("マニフェストにライセンスがありません"))?;
-    let license_text = unescape(tag(&xml[lic..], "license").ok_or_else(|| err("ライセンスの解析に失敗しました"))?);
+    let lic = xml
+        .find(&lic_start)
+        .ok_or_else(|| err("マニフェストにライセンスがありません"))?;
+    let license_text =
+        unescape(tag(&xml[lic..], "license").ok_or_else(|| err("ライセンスの解析に失敗しました"))?);
 
-    let pkg = between(xml, "<remotePackage path=\"cmdline-tools;latest\">", "</remotePackage>")
-        .ok_or_else(|| err("cmdline-tools;latest がマニフェストにありません"))?;
+    let pkg = between(
+        xml,
+        "<remotePackage path=\"cmdline-tools;latest\">",
+        "</remotePackage>",
+    )
+    .ok_or_else(|| err("cmdline-tools;latest がマニフェストにありません"))?;
     let want = format!("<host-os>{host}</host-os>");
     let mut rest = pkg;
     while let Some(block) = between(rest, "<archive>", "</archive>") {
         if block.contains(&want) {
-            let size = tag(block, "size").and_then(|v| v.parse().ok()).ok_or_else(|| err("size 不正"))?;
-            let sha1 = tag(block, "checksum").ok_or_else(|| err("checksum なし"))?.to_ascii_lowercase();
+            let size = tag(block, "size")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| err("size 不正"))?;
+            let sha1 = tag(block, "checksum")
+                .ok_or_else(|| err("checksum なし"))?
+                .to_ascii_lowercase();
             let url = tag(block, "url").ok_or_else(|| err("url なし"))?;
             if url.contains("..") || url.contains('/') || url.contains("://") {
                 return Err(err("不正なダウンロード URL"));
             }
             return Ok(Manifest {
                 license_text,
-                cmdline_tools: Archive { url: format!("{BASE_URL}{url}"), size, sha1 },
+                cmdline_tools: Archive {
+                    url: format!("{BASE_URL}{url}"),
+                    size,
+                    sha1,
+                },
             });
         }
         let after = rest.find("</archive>").unwrap() + "</archive>".len();
@@ -151,10 +189,15 @@ fn sha1_file(path: &Path) -> io::Result<String> {
 
 /// Extract the zip, dropping the leading `cmdline-tools/` component, into `dest`.
 fn extract_strip_first(zip_path: &Path, dest: &Path) -> io::Result<()> {
-    let mut zip = zip::ZipArchive::new(fs::File::open(zip_path)?).map_err(|e| err(format!("zip 展開失敗: {e}")))?;
+    let mut zip = zip::ZipArchive::new(fs::File::open(zip_path)?)
+        .map_err(|e| err(format!("zip 展開失敗: {e}")))?;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| err(format!("zip 展開失敗: {e}")))?;
-        let rel = entry.enclosed_name().ok_or_else(|| err(format!("不正なパスを含むアーカイブです: {}", entry.name())))?;
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| err(format!("zip 展開失敗: {e}")))?;
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| err(format!("不正なパスを含むアーカイブです: {}", entry.name())))?;
         if rel.components().any(|c| match c {
             std::path::Component::Normal(part) => {
                 let name = part.to_string_lossy();
@@ -203,7 +246,10 @@ fn replace_install(staging: &Path, dest: &Path, work: tempfile::TempDir) -> io::
         if had_previous {
             if let Err(restore) = fs::rename(&backup, dest) {
                 let _ = work.keep();
-                return Err(err(format!("更新失敗: {e}; 復元失敗: {restore}; バックアップ: {}", backup.display())));
+                return Err(err(format!(
+                    "更新失敗: {e}; 復元失敗: {restore}; バックアップ: {}",
+                    backup.display()
+                )));
             }
         }
         return Err(e);
@@ -219,19 +265,35 @@ pub struct SdkInstaller<'a> {
 
 impl SdkInstaller<'_> {
     fn sdkmanager(&self) -> PathBuf {
-        let name = if cfg!(windows) { "sdkmanager.bat" } else { "sdkmanager" };
-        self.root.join("cmdline-tools").join("latest").join("bin").join(name)
+        let name = if cfg!(windows) {
+            "sdkmanager.bat"
+        } else {
+            "sdkmanager"
+        };
+        self.root
+            .join("cmdline-tools")
+            .join("latest")
+            .join("bin")
+            .join(name)
     }
 
     /// Download, verify (SHA-1) and extract the command-line tools.
-    pub fn install_cmdline_tools(&self, m: &Manifest, on_progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()> {
+    pub fn install_cmdline_tools(
+        &self,
+        m: &Manifest,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         let tmp = tempfile::tempdir_in(&self.root)?;
         let zip_path = tmp.path().join("commandlinetools.zip");
-        self.http.download(&m.cmdline_tools.url, &zip_path, on_progress)?;
+        self.http
+            .download(&m.cmdline_tools.url, &zip_path, on_progress)?;
         let actual = sha1_file(&zip_path)?;
         if actual != m.cmdline_tools.sha1 {
-            return Err(err(format!("チェックサム不一致（期待 {} / 実際 {actual}）", m.cmdline_tools.sha1)));
+            return Err(err(format!(
+                "チェックサム不一致（期待 {} / 実際 {actual}）",
+                m.cmdline_tools.sha1
+            )));
         }
         let staging = tmp.path().join("staging");
         extract_strip_first(&zip_path, &staging)?;
@@ -243,20 +305,40 @@ impl SdkInstaller<'_> {
     /// Run `sdkmanager --licenses`, answering "y". Call only after the user
     /// has accepted the license text shown in the UI. Returns sdkmanager output.
     pub fn accept_licenses(&self) -> io::Result<String> {
-        let args = vec![format!("--sdk_root={}", self.root.display()), "--licenses".to_string()];
-        let out = self.runner.run_with_input(&self.sdkmanager(), &args, &"y\n".repeat(30))?;
+        let args = vec![
+            format!("--sdk_root={}", self.root.display()),
+            "--licenses".to_string(),
+        ];
+        let out = self
+            .runner
+            .run_with_input(&self.sdkmanager(), &args, &"y\n".repeat(30))?;
         if out.success() {
             Ok(out.stdout)
         } else {
-            Err(err(format!("ライセンス処理に失敗: {}", out.stderr.trim().lines().last().unwrap_or(""))))
+            Err(err(format!(
+                "ライセンス処理に失敗: {}",
+                out.stderr.trim().lines().last().unwrap_or("")
+            )))
         }
     }
 
-    pub fn install_packages(&self, packages: &[&str], on_line: &mut dyn FnMut(&str)) -> io::Result<()> {
+    pub fn install_packages(
+        &self,
+        packages: &[&str],
+        on_line: &mut dyn FnMut(&str),
+    ) -> io::Result<()> {
         let mut args = vec![format!("--sdk_root={}", self.root.display())];
         args.extend(packages.iter().map(|p| p.to_string()));
-        let code = self.runner.run_streaming(&self.sdkmanager(), &args, on_line)?;
-        if code == 0 { Ok(()) } else { Err(err(format!("sdkmanager が終了コード {code} で失敗しました"))) }
+        let code = self
+            .runner
+            .run_streaming(&self.sdkmanager(), &args, on_line)?;
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(err(format!(
+                "sdkmanager が終了コード {code} で失敗しました"
+            )))
+        }
     }
 }
 
@@ -280,17 +362,28 @@ pub fn jdk_api_url(os: &str, arch: &str) -> String {
 
 /// (os, arch) names used by the Adoptium API for the running platform.
 pub fn jdk_platform() -> io::Result<(&'static str, &'static str)> {
-    let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "linux") { "linux" } else {
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
         return Err(err("この OS では JDK の自動インストールに対応していません"));
     };
-    let arch = if cfg!(target_arch = "x86_64") { "x64" } else if cfg!(target_arch = "aarch64") { "aarch64" } else {
-        return Err(err("このアーキテクチャでは JDK の自動インストールに対応していません"));
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        return Err(err(
+            "このアーキテクチャでは JDK の自動インストールに対応していません",
+        ));
     };
     Ok((os, arch))
 }
 
 pub fn parse_jdk_assets(json: &str) -> io::Result<JdkPackage> {
-    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| err(format!("JDK 情報の解析に失敗: {e}")))?;
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| err(format!("JDK 情報の解析に失敗: {e}")))?;
     let pkg = v
         .get(0)
         .and_then(|a| a.get("binary"))
@@ -300,7 +393,9 @@ pub fn parse_jdk_assets(json: &str) -> io::Result<JdkPackage> {
     let (name, url, sha256) = (
         s("name").ok_or_else(|| err("name なし"))?,
         s("link").ok_or_else(|| err("link なし"))?,
-        s("checksum").ok_or_else(|| err("checksum なし"))?.to_ascii_lowercase(),
+        s("checksum")
+            .ok_or_else(|| err("checksum なし"))?
+            .to_ascii_lowercase(),
     );
     if !url.starts_with("https://github.com/adoptium/") {
         return Err(err("想定外の JDK ダウンロード先です"));
@@ -308,7 +403,12 @@ pub fn parse_jdk_assets(json: &str) -> io::Result<JdkPackage> {
     if !(name.ends_with(".zip") || name.ends_with(".tar.gz")) {
         return Err(err("未対応の JDK アーカイブ形式です"));
     }
-    Ok(JdkPackage { name, url, sha256, size: pkg.get("size").and_then(|x| x.as_u64()).unwrap_or(0) })
+    Ok(JdkPackage {
+        name,
+        url,
+        sha256,
+        size: pkg.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+    })
 }
 
 pub fn fetch_jdk(http: &dyn Downloader) -> io::Result<JdkPackage> {
@@ -338,10 +438,22 @@ fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
     for entry in ar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
-        if path.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
-            return Err(err(format!("不正なパスを含むアーカイブです: {}", path.display())));
+        if path.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(err(format!(
+                "不正なパスを含むアーカイブです: {}",
+                path.display()
+            )));
         }
-        let rel: PathBuf = path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).skip(1).collect();
+        let rel: PathBuf = path
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .skip(1)
+            .collect();
         if rel.as_os_str().is_empty() {
             continue;
         }
@@ -351,8 +463,14 @@ fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
         }
         if entry.header().entry_type() == tar::EntryType::Link {
             // Hard-link targets are archive paths including the top-level dir.
-            let target = entry.link_name()?.ok_or_else(|| err("リンク先がありません"))?.into_owned();
-            if target.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| err("リンク先がありません"))?
+                .into_owned();
+            if target
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
                 return Err(err(format!("不正なリンク先: {}", target.display())));
             }
             let target: PathBuf = target.components().skip(1).collect();
@@ -362,7 +480,10 @@ fn extract_tar_gz_strip_first(archive: &Path, dest: &Path) -> io::Result<()> {
         }
         #[cfg(unix)]
         if entry.header().entry_type().is_symlink() {
-            let target = entry.link_name()?.ok_or_else(|| err("リンク先がありません"))?.into_owned();
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| err("リンク先がありません"))?
+                .into_owned();
             if target.is_absolute() {
                 return Err(err("絶対パスへのリンクです"));
             }
@@ -393,7 +514,9 @@ pub fn install_jdk(
     jdk_dir: &Path,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> io::Result<()> {
-    let parent = jdk_dir.parent().ok_or_else(|| err("インストール先が不正です"))?;
+    let parent = jdk_dir
+        .parent()
+        .ok_or_else(|| err("インストール先が不正です"))?;
     fs::create_dir_all(parent)?;
     let tmp = tempfile::tempdir_in(parent)?;
     let archive = tmp.path().join("archive");
@@ -401,7 +524,10 @@ pub fn install_jdk(
     http.download(&pkg.url, &archive, on_progress)?;
     let actual = sha256_file(&archive)?;
     if actual != pkg.sha256 {
-        return Err(err(format!("JDK のチェックサム不一致（期待 {} / 実際 {actual}）", pkg.sha256)));
+        return Err(err(format!(
+            "JDK のチェックサム不一致（期待 {} / 実際 {actual}）",
+            pkg.sha256
+        )));
     }
     if pkg.name.ends_with(".zip") {
         extract_strip_first(&archive, &staging)?;
@@ -414,7 +540,11 @@ pub fn install_jdk(
 /// `<jdk_dir>` if it contains a usable `bin/java`.
 pub fn local_java_home(jdk_dir: &Path) -> Option<PathBuf> {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
-    jdk_dir.join("bin").join(exe).is_file().then(|| jdk_dir.to_path_buf())
+    jdk_dir
+        .join("bin")
+        .join(exe)
+        .is_file()
+        .then(|| jdk_dir.to_path_buf())
 }
 
 // ------------------------------------------------------- Visual C++ runtime
@@ -435,7 +565,9 @@ pub fn needs_vcredist() -> bool {
     if !cfg!(windows) {
         return false;
     }
-    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).map(PathBuf::from);
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .map(PathBuf::from);
     root.is_none_or(|r| vcredist_missing(&r.join("System32")))
 }
 
@@ -444,7 +576,17 @@ fn ps_quote(p: &Path) -> String {
 }
 
 fn powershell(runner: &dyn CommandRunner, script: &str) -> io::Result<crate::runner::Output> {
-    let args: Vec<String> = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script].iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     runner.run(Path::new("powershell.exe"), &args)
 }
 
@@ -485,7 +627,13 @@ pub fn install_vcredist(
         match out.status {
             0 | 3010 | 1641 | 1638 => Ok(()),
             code => {
-                let tail: Vec<String> = fs::read_to_string(&log).unwrap_or_default().lines().rev().take(12).map(str::to_string).collect();
+                let tail: Vec<String> = fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .take(12)
+                    .map(str::to_string)
+                    .collect();
                 let tail: Vec<String> = tail.into_iter().rev().collect();
                 Err(err(format!(
                     "Visual C++ のインストールに失敗しました（終了コード {code}）: {}\nログ: {}\n{}",
@@ -527,7 +675,10 @@ mod tests {
     #[test]
     fn parses_manifest() {
         let m = parse_manifest(XML, "windows").unwrap();
-        assert_eq!(m.cmdline_tools.url, format!("{BASE_URL}commandlinetools-win-1_latest.zip"));
+        assert_eq!(
+            m.cmdline_tools.url,
+            format!("{BASE_URL}commandlinetools-win-1_latest.zip")
+        );
         assert_eq!(m.cmdline_tools.size, 20);
         assert_eq!(m.cmdline_tools.sha1, "bbb");
         assert_eq!(m.license_text, "Terms & Conditions\n1. Accept <this>");
@@ -537,7 +688,10 @@ mod tests {
 
     #[test]
     fn rejects_suspicious_url() {
-        let bad = XML.replace("commandlinetools-win-1_latest.zip", "http://evil.example/x.zip");
+        let bad = XML.replace(
+            "commandlinetools-win-1_latest.zip",
+            "http://evil.example/x.zip",
+        );
         assert!(parse_manifest(&bad, "windows").is_err());
     }
 
@@ -546,7 +700,12 @@ mod tests {
         fn get_text(&self, _: &str) -> io::Result<String> {
             Ok(XML.into())
         }
-        fn download(&self, _: &str, dest: &Path, p: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()> {
+        fn download(
+            &self,
+            _: &str,
+            dest: &Path,
+            p: &mut dyn FnMut(u64, Option<u64>),
+        ) -> io::Result<()> {
             fs::write(dest, &self.0)?;
             p(self.0.len() as u64, Some(self.0.len() as u64));
             Ok(())
@@ -557,11 +716,24 @@ mod tests {
     struct MockRunner(Mutex<Vec<String>>);
     impl CommandRunner for MockRunner {
         fn run_with_input(&self, p: &Path, a: &[String], input: &str) -> io::Result<Output> {
-            self.0.lock().unwrap().push(format!("{} {} input={}", p.file_name().unwrap().to_string_lossy(), a.join(" "), input.len()));
+            self.0.lock().unwrap().push(format!(
+                "{} {} input={}",
+                p.file_name().unwrap().to_string_lossy(),
+                a.join(" "),
+                input.len()
+            ));
             Ok(Output::default())
         }
-        fn run_streaming(&self, _: &Path, a: &[String], on: &mut dyn FnMut(&str)) -> io::Result<i32> {
-            self.0.lock().unwrap().push(format!("stream {}", a.join(" ")));
+        fn run_streaming(
+            &self,
+            _: &Path,
+            a: &[String],
+            on: &mut dyn FnMut(&str),
+        ) -> io::Result<i32> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("stream {}", a.join(" ")));
             on("ok");
             Ok(0)
         }
@@ -575,7 +747,8 @@ mod tests {
         {
             let mut w = zip::ZipWriter::new(&mut buf);
             for (n, d) in entries {
-                w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+                w.start_file(*n, zip::write::SimpleFileOptions::default())
+                    .unwrap();
                 w.write_all(d).unwrap();
             }
             w.finish().unwrap();
@@ -587,7 +760,14 @@ mod tests {
         let mut h = Sha1::new();
         h.update(data);
         let sha1: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        Manifest { license_text: String::new(), cmdline_tools: Archive { url: "u".into(), size: data.len() as u64, sha1 } }
+        Manifest {
+            license_text: String::new(),
+            cmdline_tools: Archive {
+                url: "u".into(),
+                size: data.len() as u64,
+                sha1,
+            },
+        }
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -600,16 +780,25 @@ mod tests {
     #[test]
     fn installs_verifies_and_strips_prefix() {
         let root = tmp("ok");
-        let zip = make_zip(&[("cmdline-tools/bin/sdkmanager", b"x"), ("cmdline-tools/lib/a.jar", b"y")]);
+        let zip = make_zip(&[
+            ("cmdline-tools/bin/sdkmanager", b"x"),
+            ("cmdline-tools/lib/a.jar", b"y"),
+        ]);
         let http = MockHttp(zip.clone());
         let runner = MockRunner::default();
-        let inst = SdkInstaller { http: &http, runner: &runner, root: root.clone() };
-        inst.install_cmdline_tools(&manifest_for(&zip), &mut |_, _| {}).unwrap();
+        let inst = SdkInstaller {
+            http: &http,
+            runner: &runner,
+            root: root.clone(),
+        };
+        inst.install_cmdline_tools(&manifest_for(&zip), &mut |_, _| {})
+            .unwrap();
         assert!(root.join("cmdline-tools/latest/bin/sdkmanager").is_file());
         assert!(root.join("cmdline-tools/latest/lib/a.jar").is_file());
         assert!(!root.join(".download").exists());
         inst.accept_licenses().unwrap();
-        inst.install_packages(&["platform-tools", "emulator"], &mut |_| {}).unwrap();
+        inst.install_packages(&["platform-tools", "emulator"], &mut |_| {})
+            .unwrap();
         let calls = runner.0.lock().unwrap().clone();
         assert!(calls[0].contains("--licenses") && calls[0].contains("input=60"));
         assert!(calls[1].ends_with("platform-tools emulator"));
@@ -622,7 +811,11 @@ mod tests {
         let zip = make_zip(&[("cmdline-tools/a", b"x")]);
         let http = MockHttp(zip.clone());
         let runner = MockRunner::default();
-        let inst = SdkInstaller { http: &http, runner: &runner, root: root.clone() };
+        let inst = SdkInstaller {
+            http: &http,
+            runner: &runner,
+            root: root.clone(),
+        };
         let mut m = manifest_for(&zip);
         m.cmdline_tools.sha1 = "0".repeat(40);
         assert!(inst.install_cmdline_tools(&m, &mut |_, _| {}).is_err());
@@ -635,8 +828,14 @@ mod tests {
 
         let evil = make_zip(&[("cmdline-tools/../../evil.txt", b"x")]);
         let http = MockHttp(evil.clone());
-        let inst = SdkInstaller { http: &http, runner: &runner, root: root.clone() };
-        assert!(inst.install_cmdline_tools(&manifest_for(&evil), &mut |_, _| {}).is_err());
+        let inst = SdkInstaller {
+            http: &http,
+            runner: &runner,
+            root: root.clone(),
+        };
+        assert!(inst
+            .install_cmdline_tools(&manifest_for(&evil), &mut |_, _| {})
+            .is_err());
         assert!(!root.parent().unwrap().join("evil.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -660,14 +859,25 @@ mod tests {
         let mut h = Sha256::new();
         h.update(&zip);
         let sha256: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        let pkg = JdkPackage { name: "x.zip".into(), url: "u".into(), sha256, size: 0 };
+        let pkg = JdkPackage {
+            name: "x.zip".into(),
+            url: "u".into(),
+            sha256,
+            size: 0,
+        };
         let http = MockHttp(zip);
         let dir = root.join("jdk");
         install_jdk(&http, &pkg, &dir, &mut |_, _| {}).unwrap();
         assert!(dir.join("bin/java").is_file());
         assert!(!root.join(".x.zip").exists());
-        assert_eq!(local_java_home(&dir).is_some(), cfg!(unix) || dir.join("bin/java.exe").exists());
-        let bad = JdkPackage { sha256: "0".repeat(64), ..pkg };
+        assert_eq!(
+            local_java_home(&dir).is_some(),
+            cfg!(unix) || dir.join("bin/java.exe").exists()
+        );
+        let bad = JdkPackage {
+            sha256: "0".repeat(64),
+            ..pkg
+        };
         assert!(install_jdk(&http, &bad, &root.join("jdk2"), &mut |_, _| {}).is_err());
         assert!(!root.join("jdk2").exists());
         fs::remove_dir_all(root).unwrap();
@@ -688,7 +898,10 @@ mod tests {
     fn extracts_tar_gz_with_hardlink_and_rejects_traversal() {
         let root = tmp("tar");
         let data = {
-            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
             let mut h = tar::Header::new_gnu();
             h.set_size(1);
             h.set_mode(0o755);
@@ -698,7 +911,8 @@ mod tests {
             l.set_entry_type(tar::EntryType::Link);
             l.set_size(0);
             l.set_cksum();
-            b.append_link(&mut l, "jdk-17/bin/java2", "jdk-17/bin/java").unwrap();
+            b.append_link(&mut l, "jdk-17/bin/java2", "jdk-17/bin/java")
+                .unwrap();
             b.into_inner().unwrap().finish().unwrap()
         };
         let f = root.join("a.tar.gz");
@@ -710,7 +924,10 @@ mod tests {
         let mut h = tar::Header::new_gnu();
         h.set_size(1);
         h.set_cksum();
-        let mut raw = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let mut raw = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
         // append_data rejects "..", so write the name into the header directly.
         h.as_old_mut().name[..12].copy_from_slice(b"x/../../evil");
         h.set_cksum();
@@ -734,10 +951,26 @@ mod tests {
         struct Ps(Mutex<Vec<String>>, i32);
         impl CommandRunner for Ps {
             fn run_with_input(&self, p: &Path, a: &[String], _: &str) -> io::Result<Output> {
-                self.0.lock().unwrap().push(format!("{} {}", p.display(), a.last().cloned().unwrap_or_default()));
-                Ok(Output { status: if a.last().is_some_and(|s| s.contains("Start-Process")) { self.1 } else { 0 }, ..Default::default() })
+                self.0.lock().unwrap().push(format!(
+                    "{} {}",
+                    p.display(),
+                    a.last().cloned().unwrap_or_default()
+                ));
+                Ok(Output {
+                    status: if a.last().is_some_and(|s| s.contains("Start-Process")) {
+                        self.1
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                })
             }
-            fn run_streaming(&self, _: &Path, _: &[String], _: &mut dyn FnMut(&str)) -> io::Result<i32> {
+            fn run_streaming(
+                &self,
+                _: &Path,
+                _: &[String],
+                _: &mut dyn FnMut(&str),
+            ) -> io::Result<i32> {
                 Ok(0)
             }
             fn spawn_detached(&self, _: &Path, _: &[String], _: Option<&Path>) -> io::Result<()> {
@@ -748,11 +981,20 @@ mod tests {
         let ok = Ps(Mutex::new(vec![]), 3010);
         install_vcredist(&http, &ok, &d.join("work"), &mut |_, _| {}, &mut |_| {}).unwrap();
         let calls = ok.0.lock().unwrap().clone();
-        assert!(calls[0].contains("Get-AuthenticodeSignature") && calls[0].contains("Microsoft Corporation"));
-        assert!(calls[1].contains("-Verb RunAs") && calls[1].contains("WaitForExit") && calls[1].contains("'/passive','/norestart','/log'"));
+        assert!(
+            calls[0].contains("Get-AuthenticodeSignature")
+                && calls[0].contains("Microsoft Corporation")
+        );
+        assert!(
+            calls[1].contains("-Verb RunAs")
+                && calls[1].contains("WaitForExit")
+                && calls[1].contains("'/passive','/norestart','/log'")
+        );
         assert!(!d.join("work/vc_redist.x64.exe").exists());
         let bad = Ps(Mutex::new(vec![]), 1603);
-        assert!(install_vcredist(&http, &bad, &d.join("work"), &mut |_, _| {}, &mut |_| {}).is_err());
+        assert!(
+            install_vcredist(&http, &bad, &d.join("work"), &mut |_, _| {}, &mut |_| {}).is_err()
+        );
         fs::remove_dir_all(d).unwrap();
     }
 

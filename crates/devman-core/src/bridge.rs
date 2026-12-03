@@ -91,13 +91,21 @@ impl SystemImage {
             F::Wear => t.contains("wear"),
             F::Automotive => t.contains("automotive"),
             F::Desktop => t.contains("desktop"),
-            F::Phone | F::Tablet => !(t.contains("tv") || t.contains("wear") || t.contains("automotive") || t.contains("desktop")),
+            F::Phone | F::Tablet => {
+                !(t.contains("tv")
+                    || t.contains("wear")
+                    || t.contains("automotive")
+                    || t.contains("desktop"))
+            }
         }
     }
 
     /// Stable release like `34` or `37.2` (no canary/beta/codename suffix).
     pub fn is_stable(&self) -> bool {
-        !self.api.is_empty() && self.api.chars().all(|c| c.is_ascii_digit() || c == '.') && !self.api.starts_with('.') && !self.api.ends_with('.')
+        !self.api.is_empty()
+            && self.api.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && !self.api.starts_with('.')
+            && !self.api.ends_with('.')
     }
 
     /// Sort key: `major * 1000 + minor`; codenames sort as newest.
@@ -130,9 +138,25 @@ pub fn runnable_abis(host_abi: &str) -> &'static [&'static str] {
 /// runnable on the host CPU (see `runnable_abis`; 64-bit preferred) and form factor, stable (numeric) API levels
 /// only, standard tags, limited to the newest few API levels. Falls back to
 /// progressively looser criteria so the tab is never needlessly empty.
-pub fn recommended_images(images: &[SystemImage], form: crate::avd::FormFactor, host_abi: &str) -> Vec<usize> {
+pub fn recommended_images(
+    images: &[SystemImage],
+    form: crate::avd::FormFactor,
+    host_abi: &str,
+) -> Vec<usize> {
     const KEEP_APIS: usize = 8;
-    let standard = |t: &str| matches!(t, "google_apis" | "google_apis_playstore" | "android-tv" | "google-tv" | "android-wear" | "android-automotive" | "android-desktop" | "default");
+    let standard = |t: &str| {
+        matches!(
+            t,
+            "google_apis"
+                | "google_apis_playstore"
+                | "android-tv"
+                | "google-tv"
+                | "android-wear"
+                | "android-automotive"
+                | "android-desktop"
+                | "default"
+        )
+    };
     let abis = runnable_abis(host_abi);
     let attempts: [&dyn Fn(&SystemImage) -> bool; 3] = [
         &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.is_stable() && standard(&i.tag),
@@ -144,8 +168,18 @@ pub fn recommended_images(images: &[SystemImage], form: crate::avd::FormFactor, 
         if idx.is_empty() {
             continue;
         }
-        let rank = |n: usize| abis.iter().position(|a| *a == images[n].abi).unwrap_or(usize::MAX);
-        idx.sort_by_key(|&n| (std::cmp::Reverse(images[n].api_sort_key()), images[n].tag.clone(), rank(n)));
+        let rank = |n: usize| {
+            abis.iter()
+                .position(|a| *a == images[n].abi)
+                .unwrap_or(usize::MAX)
+        };
+        idx.sort_by_key(|&n| {
+            (
+                std::cmp::Reverse(images[n].api_sort_key()),
+                images[n].tag.clone(),
+                rank(n),
+            )
+        });
         // Same API + tag offered in several ABIs: keep the best one.
         idx.dedup_by(|b, a| images[*a].api == images[*b].api && images[*a].tag == images[*b].tag);
         let mut apis: Vec<u64> = idx.iter().map(|&n| images[n].api_sort_key()).collect();
@@ -196,7 +230,12 @@ pub struct SdkBridge {
 impl SdkBridge {
     pub fn new(diag: Diagnostics, log_dir: PathBuf, runner: Arc<dyn CommandRunner>) -> Self {
         let avd_home = AvdHome::new(diag.avd_home.clone().unwrap_or_default());
-        Self { diag, avd_home, log_dir, runner }
+        Self {
+            diag,
+            avd_home,
+            log_dir,
+            runner,
+        }
     }
 
     /// Same configuration with fresh diagnostics (e.g. after installing the SDK).
@@ -226,10 +265,22 @@ impl SdkBridge {
         } else {
             // Combine both streams: some tools (avdmanager) print only "null" on
             // stderr and the real reason on stdout.
-            let tail: Vec<&str> = out.stdout.lines().chain(out.stderr.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
+            let tail: Vec<&str> = out
+                .stdout
+                .lines()
+                .chain(out.stderr.lines())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
             let from = tail.len().saturating_sub(5);
-            let detail = if tail.is_empty() { format!("終了コード {}", out.status) } else { tail[from..].join(" / ") };
-            Err(err(format!("{what} 失敗: {detail}（詳細は devman.log を参照）")))
+            let detail = if tail.is_empty() {
+                format!("終了コード {}", out.status)
+            } else {
+                tail[from..].join(" / ")
+            };
+            Err(err(format!(
+                "{what} 失敗: {detail}（詳細は devman.log を参照）"
+            )))
         }
     }
 }
@@ -255,7 +306,11 @@ impl AvdRepository for SdkBridge {
     }
 
     fn create_avd(&self, name: &str, image_package: &str, device_id: &str) -> io::Result<String> {
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
             return Err(err("AVD 名は英数字・_ - . のみ使用できます"));
         }
         let mut args = vec!["create", "avd", "-n", name, "-k", image_package];
@@ -268,13 +323,18 @@ impl AvdRepository for SdkBridge {
             let _ = std::fs::create_dir_all(dir);
         }
         // avdmanager asks about a custom hardware profile; answer "no".
-        let out = self.runner.run_with_input(self.tool(Tool::AvdManager)?, &args, "no\n")?;
+        let out = self
+            .runner
+            .run_with_input(self.tool(Tool::AvdManager)?, &args, "no\n")?;
         let out = Self::check(out, "AVD 作成")?;
         Ok(out.stdout)
     }
 
     fn list_device_definitions(&self) -> io::Result<Vec<DeviceDefinition>> {
-        let out = Self::check(self.cmdline(Tool::AvdManager, &["list", "device"])?, "device 一覧取得")?;
+        let out = Self::check(
+            self.cmdline(Tool::AvdManager, &["list", "device"])?,
+            "device 一覧取得",
+        )?;
         Ok(parse_device_definitions(&out.stdout))
     }
 }
@@ -302,8 +362,14 @@ impl DeviceBridge for SdkBridge {
         Ok(avds
             .into_iter()
             .map(|avd| {
-                let running_serial = running.iter().find(|(_, n)| *n == avd.name).map(|(s, _)| s.clone());
-                VirtualDevice { avd, running_serial }
+                let running_serial = running
+                    .iter()
+                    .find(|(_, n)| *n == avd.name)
+                    .map(|(s, _)| s.clone());
+                VirtualDevice {
+                    avd,
+                    running_serial,
+                }
             })
             .collect())
     }
@@ -312,7 +378,8 @@ impl DeviceBridge for SdkBridge {
         self.avd_home.load(avd_name)?; // validates the name
         let emu = self.tool(Tool::Emulator)?;
         let args = build_launch_args(avd_name, opts);
-        self.runner.spawn_detached(emu, &args, Some(&self.log_path(avd_name)))
+        self.runner
+            .spawn_detached(emu, &args, Some(&self.log_path(avd_name)))
     }
 
     fn stop(&self, serial: &str) -> io::Result<()> {
@@ -349,7 +416,16 @@ impl DeviceBridge for SdkBridge {
     }
 
     fn log_path(&self, avd_name: &str) -> PathBuf {
-        let safe: String = avd_name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
+        let safe: String = avd_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
         self.log_dir.join(format!("{safe}.log"))
     }
 }
@@ -359,14 +435,24 @@ impl SdkBridge {
     pub fn image_installed(&self, package: &str) -> bool {
         let parts: Vec<&str> = package.split(';').collect();
         match (&self.diag.sdk, parts.as_slice()) {
-            (Some(sdk), ["system-images", api, tag, abi]) => sdk.path.join("system-images").join(api).join(tag).join(abi).join("package.xml").is_file(),
+            (Some(sdk), ["system-images", api, tag, abi]) => sdk
+                .path
+                .join("system-images")
+                .join(api)
+                .join(tag)
+                .join(abi)
+                .join("package.xml")
+                .is_file(),
             _ => false,
         }
     }
 
     /// `sdkmanager --list` with its output (repository fetch progress) streamed
     /// line by line, so a slow or stuck download is visible to the user.
-    pub fn list_images_streaming(&self, on_line: &mut dyn FnMut(&str)) -> io::Result<Vec<SystemImage>> {
+    pub fn list_images_streaming(
+        &self,
+        on_line: &mut dyn FnMut(&str),
+    ) -> io::Result<Vec<SystemImage>> {
         let tool = self.tool(Tool::SdkManager)?;
         let mut args = Vec::new();
         if let Some(sdk) = &self.diag.sdk {
@@ -383,8 +469,15 @@ impl SdkBridge {
         let _ = std::fs::create_dir_all(&self.log_dir);
         let _ = std::fs::write(self.log_dir.join("sdkmanager-list.log"), &all);
         if code != 0 {
-            let last = all.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-            return Err(err(format!("sdkmanager --list 失敗 (終了コード {code}): {}", last.trim())));
+            let last = all
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            return Err(err(format!(
+                "sdkmanager --list 失敗 (終了コード {code}): {}",
+                last.trim()
+            )));
         }
         Ok(parse_sdkmanager_images(&all))
     }
@@ -400,8 +493,16 @@ impl ImageCatalog for SdkBridge {
             return Err(err("system image 以外はインストールできません"));
         }
         let tool = self.tool(Tool::SdkManager)?;
-        let code = self.runner.run_streaming(tool, &[package.to_string()], on_line)?;
-        if code == 0 { Ok(()) } else { Err(err(format!("sdkmanager が終了コード {code} で失敗しました"))) }
+        let code = self
+            .runner
+            .run_streaming(tool, &[package.to_string()], on_line)?;
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(err(format!(
+                "sdkmanager が終了コード {code} で失敗しました"
+            )))
+        }
     }
 }
 
@@ -429,7 +530,9 @@ fn strip_ansi(s: &str) -> String {
 /// when the log shows no error (yet).
 pub fn diagnose_emulator_log(log: &str) -> Option<String> {
     let text = strip_ansi(log);
-    if text.contains("requires hardware acceleration") || text.contains("Virtualization extension is not supported") {
+    if text.contains("requires hardware acceleration")
+        || text.contains("Virtualization extension is not supported")
+    {
         return Some(
             "x86_64 エミュレーションにはハードウェア仮想化(Hyper-V / WHPX など)が必要ですが、この環境では使えません。\
              Windows Sandbox や仮想マシンの中では動作しないことがあります。実機の Windows で、仮想化を有効にして試してください。"
@@ -470,7 +573,12 @@ pub fn parse_device_definitions(out: &str) -> Vec<DeviceDefinition> {
         let c = std::mem::take(cur);
         if let Some(id) = c.id {
             let name = c.name.unwrap_or_else(|| id.clone());
-            v.push(DeviceDefinition { id, name, oem: c.oem, tag: c.tag });
+            v.push(DeviceDefinition {
+                id,
+                name,
+                oem: c.oem,
+                tag: c.tag,
+            });
         }
     }
     let mut v = Vec::new();
@@ -482,7 +590,11 @@ pub fn parse_device_definitions(out: &str) -> Vec<DeviceDefinition> {
         } else if let Some(rest) = t.strip_prefix("id:") {
             flush(&mut cur, &mut v);
             // `3 or "pixel_7"` — use the quoted string id.
-            cur.id = rest.split('"').nth(1).map(|s| s.to_string()).or_else(|| Some(rest.trim().to_string()));
+            cur.id = rest
+                .split('"')
+                .nth(1)
+                .map(|s| s.to_string())
+                .or_else(|| Some(rest.trim().to_string()));
         } else if let Some(rest) = t.strip_prefix("Name:") {
             cur.name = Some(rest.trim().to_string());
         } else if let Some(rest) = t.strip_prefix("OEM :") {
@@ -517,7 +629,10 @@ pub fn parse_sdkmanager_images(out: &str) -> Vec<SystemImage> {
         }
         let (path, description) = if t.contains('|') {
             let cells: Vec<&str> = t.split('|').map(|c| c.trim()).collect();
-            (cells[0].to_string(), cells.get(2).copied().unwrap_or("").to_string())
+            (
+                cells[0].to_string(),
+                cells.get(2).copied().unwrap_or("").to_string(),
+            )
         } else {
             let mut it = t.split_whitespace();
             let path = it.next().unwrap_or("").to_string();
@@ -559,7 +674,10 @@ mod tests {
         let v = parse_sdkmanager_images(out);
         assert_eq!(v.len(), 3);
         assert_eq!(v[0].package, "system-images;android-36;google_apis;x86_64");
-        assert_eq!(v[0].description, "Google APIs Intel x86_64 Atom System Image");
+        assert_eq!(
+            v[0].description,
+            "Google APIs Intel x86_64 Atom System Image"
+        );
         assert!(v[0].installed && !v[1].installed && !v[2].installed);
         assert!(v[1].is_stable() && !v[2].is_stable());
         assert!(v[1].api_sort_key() > v[0].api_sort_key());
@@ -576,7 +694,14 @@ mod tests {
 
     #[test]
     fn recommended_picks_newest_stable_host_images() {
-        let mk = |api: &str, tag: &str, abi: &str| SystemImage { package: format!("system-images;android-{api};{tag};{abi}"), api: api.into(), tag: tag.into(), abi: abi.into(), description: String::new(), installed: false };
+        let mk = |api: &str, tag: &str, abi: &str| SystemImage {
+            package: format!("system-images;android-{api};{tag};{abi}"),
+            api: api.into(),
+            tag: tag.into(),
+            abi: abi.into(),
+            description: String::new(),
+            installed: false,
+        };
         let imgs = vec![
             mk("canary-20261104", "google_apis", "x86_64"),
             mk("35", "google_apis_playstore", "x86_64"),
@@ -591,18 +716,29 @@ mod tests {
         let r = recommended_images(&imgs, crate::avd::FormFactor::Phone, "x86_64");
         let apis: Vec<&str> = r.iter().map(|&i| imgs[i].api.as_str()).collect();
         assert_eq!(apis, ["35", "34", "33", "32", "31"]);
-        assert!(r.iter().all(|&i| imgs[i].abi == "x86_64"), "32-bit duplicate dropped");
+        assert!(
+            r.iter().all(|&i| imgs[i].abi == "x86_64"),
+            "32-bit duplicate dropped"
+        );
         // Only unusual tags available: falls back instead of showing nothing.
         let odd = vec![mk("34", "google_apis_ps16k", "x86_64")];
-        assert_eq!(recommended_images(&odd, crate::avd::FormFactor::Phone, "x86_64"), vec![0]);
+        assert_eq!(
+            recommended_images(&odd, crate::avd::FormFactor::Phone, "x86_64"),
+            vec![0]
+        );
     }
 
     #[test]
     fn diagnoses_emulator_failures() {
         let hw = "\u{1b}[0;39m\u{1b}[31mERROR        | x86_64 emulation currently requires hardware acceleration!\n";
-        assert!(diagnose_emulator_log(hw).unwrap().contains("ハードウェア仮想化"));
+        assert!(diagnose_emulator_log(hw)
+            .unwrap()
+            .contains("ハードウェア仮想化"));
         let other = "INFO | ok\nERROR        | Could not open disk\n";
-        assert_eq!(diagnose_emulator_log(other).unwrap(), "エミュレーターのエラー: ERROR        | Could not open disk");
+        assert_eq!(
+            diagnose_emulator_log(other).unwrap(),
+            "エミュレーターのエラー: ERROR        | Could not open disk"
+        );
         assert_eq!(diagnose_emulator_log("INFO | booting\n"), None);
     }
 
@@ -616,25 +752,61 @@ mod tests {
         fn on(&self, needle: &str, stdout: &str, status: i32) {
             self.responses.lock().unwrap().push((
                 needle.to_string(),
-                Output { status, stdout: stdout.into(), stderr: String::new() },
+                Output {
+                    status,
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                },
             ));
         }
     }
 
     impl CommandRunner for Mock {
-        fn run_with_input(&self, program: &Path, args: &[String], _input: &str) -> io::Result<Output> {
-            let line = format!("{} {}", program.file_name().unwrap().to_string_lossy(), args.join(" "));
+        fn run_with_input(
+            &self,
+            program: &Path,
+            args: &[String],
+            _input: &str,
+        ) -> io::Result<Output> {
+            let line = format!(
+                "{} {}",
+                program.file_name().unwrap().to_string_lossy(),
+                args.join(" ")
+            );
             self.calls.lock().unwrap().push(line.clone());
             let rs = self.responses.lock().unwrap();
-            Ok(rs.iter().find(|(n, _)| line.contains(n.as_str())).map(|(_, o)| o.clone()).unwrap_or_default())
+            Ok(rs
+                .iter()
+                .find(|(n, _)| line.contains(n.as_str()))
+                .map(|(_, o)| o.clone())
+                .unwrap_or_default())
         }
-        fn run_streaming(&self, program: &Path, args: &[String], on_line: &mut dyn FnMut(&str)) -> io::Result<i32> {
-            self.calls.lock().unwrap().push(format!("stream {} {}", program.display(), args.join(" ")));
+        fn run_streaming(
+            &self,
+            program: &Path,
+            args: &[String],
+            on_line: &mut dyn FnMut(&str),
+        ) -> io::Result<i32> {
+            self.calls.lock().unwrap().push(format!(
+                "stream {} {}",
+                program.display(),
+                args.join(" ")
+            ));
             on_line("[=====] 100%");
             Ok(0)
         }
-        fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()> {
-            self.calls.lock().unwrap().push(format!("spawn {} {} log={}", program.file_name().unwrap().to_string_lossy(), args.join(" "), log.is_some()));
+        fn spawn_detached(
+            &self,
+            program: &Path,
+            args: &[String],
+            log: Option<&Path>,
+        ) -> io::Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "spawn {} {} log={}",
+                program.file_name().unwrap().to_string_lossy(),
+                args.join(" "),
+                log.is_some()
+            ));
             Ok(())
         }
     }
@@ -643,20 +815,36 @@ mod tests {
         let base = std::env::temp_dir().join(format!("devman-br-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let sdk = base.join("sdk");
-        for f in ["platform-tools/adb", "emulator/emulator", "cmdline-tools/latest/bin/avdmanager", "cmdline-tools/latest/bin/sdkmanager"] {
+        for f in [
+            "platform-tools/adb",
+            "emulator/emulator",
+            "cmdline-tools/latest/bin/avdmanager",
+            "cmdline-tools/latest/bin/sdkmanager",
+        ] {
             std::fs::create_dir_all(sdk.join(f).parent().unwrap()).unwrap();
             std::fs::write(sdk.join(f), "").unwrap();
         }
         let avd = base.join("avd");
         std::fs::create_dir_all(avd.join("Pixel_7.avd")).unwrap();
         std::fs::write(avd.join("Pixel_7.avd/config.ini"), "abi.type=x86_64\n").unwrap();
-        std::fs::write(avd.join("Pixel_7.ini"), format!("path={}\ntarget=android-34\n", avd.join("Pixel_7.avd").display())).unwrap();
+        std::fs::write(
+            avd.join("Pixel_7.ini"),
+            format!(
+                "path={}\ntarget=android-34\n",
+                avd.join("Pixel_7.avd").display()
+            ),
+        )
+        .unwrap();
         (base, sdk)
     }
 
     fn bridge(tag: &str, mock: Arc<Mock>) -> (SdkBridge, PathBuf) {
         let (base, sdk) = fake_sdk(tag);
-        let env = Env::for_test(&[("ANDROID_AVD_HOME", base.join("avd").to_str().unwrap())], Some("/h"), None);
+        let env = Env::for_test(
+            &[("ANDROID_AVD_HOME", base.join("avd").to_str().unwrap())],
+            Some("/h"),
+            None,
+        );
         let diag = Diagnostics::detect_for(Some(&sdk), &env, false);
         (SdkBridge::new(diag, base.join("logs"), mock), base)
     }
@@ -664,7 +852,11 @@ mod tests {
     #[test]
     fn virtual_list_marks_running() {
         let m = Arc::new(Mock::default());
-        m.on("devices -l", "List of devices attached\nemulator-5554 device product:x\n", 0);
+        m.on(
+            "devices -l",
+            "List of devices attached\nemulator-5554 device product:x\n",
+            0,
+        );
         m.on("emu avd name", "Pixel_7\nOK\n", 0);
         let (b, base) = bridge("run", m);
         let v = b.list_virtual().unwrap();
@@ -678,9 +870,20 @@ mod tests {
         let m = Arc::new(Mock::default());
         m.on("pair", "Successfully paired", 0);
         let (b, base) = bridge("launch", m.clone());
-        b.launch("Pixel_7", &LaunchOptions { cold_boot: true, wipe_data: true, snapshot: None }).unwrap();
+        b.launch(
+            "Pixel_7",
+            &LaunchOptions {
+                cold_boot: true,
+                wipe_data: true,
+                snapshot: None,
+            },
+        )
+        .unwrap();
         b.stop("emulator-5554").unwrap();
-        assert_eq!(b.pair("1.2.3.4:5", "123456").unwrap(), "Successfully paired");
+        assert_eq!(
+            b.pair("1.2.3.4:5", "123456").unwrap(),
+            "Successfully paired"
+        );
         let calls = m.calls.lock().unwrap().clone();
         assert!(calls[0].contains("-avd Pixel_7 -no-snapshot-load -wipe-data log=true"));
         assert!(calls[1].contains("-s emulator-5554 emu kill"));
@@ -712,7 +915,15 @@ mod tests {
         let devs = "Available Android devices:\nid: 0 or \"tv_1080p\"\n    Name: Android TV (1080p)\n    OEM : Google\n---------\nid: 1 or \"pixel_7\"\n    Name: Pixel 7\n    OEM : Google\n";
         let d = parse_device_definitions(devs);
         assert_eq!(d.len(), 2);
-        assert_eq!(d[1], DeviceDefinition { id: "pixel_7".into(), name: "Pixel 7".into(), oem: "Google".into(), tag: String::new() });
+        assert_eq!(
+            d[1],
+            DeviceDefinition {
+                id: "pixel_7".into(),
+                name: "Pixel 7".into(),
+                oem: "Google".into(),
+                tag: String::new()
+            }
+        );
         assert_eq!(d[0].form_factor(), crate::avd::FormFactor::Tv);
     }
 
@@ -720,10 +931,24 @@ mod tests {
     fn create_avd_validates_and_calls() {
         let m = Arc::new(Mock::default());
         let (b, base) = bridge("create", m.clone());
-        assert!(b.create_avd("bad/name", "system-images;android-34;google_apis;x86_64", "pixel_7").is_err());
-        b.create_avd("New_1", "system-images;android-34;google_apis;x86_64", "pixel_7").unwrap();
-        assert!(m.calls.lock().unwrap()[0].contains("create avd -n New_1 -k system-images;android-34;google_apis;x86_64 -d pixel_7"));
-        b.install_image("system-images;android-34;google_apis;x86_64", &mut |_| {}).unwrap();
+        assert!(b
+            .create_avd(
+                "bad/name",
+                "system-images;android-34;google_apis;x86_64",
+                "pixel_7"
+            )
+            .is_err());
+        b.create_avd(
+            "New_1",
+            "system-images;android-34;google_apis;x86_64",
+            "pixel_7",
+        )
+        .unwrap();
+        assert!(m.calls.lock().unwrap()[0].contains(
+            "create avd -n New_1 -k system-images;android-34;google_apis;x86_64 -d pixel_7"
+        ));
+        b.install_image("system-images;android-34;google_apis;x86_64", &mut |_| {})
+            .unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 }

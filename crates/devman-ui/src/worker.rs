@@ -2,11 +2,12 @@
 
 use devman_core::bridge::DeviceDefinition;
 use devman_core::cache;
-use devman_core::{
-    AdbDevice, AvdRepository, DeviceBridge, ImageCatalog, LaunchOptions, SdkBridge, SystemImage, VirtualDevice,
-};
 use devman_core::installer::{self, JdkPackage, Manifest, SdkInstaller, UreqDownloader};
 use devman_core::SystemRunner;
+use devman_core::{
+    AdbDevice, AvdRepository, DeviceBridge, ImageCatalog, LaunchOptions, SdkBridge, SystemImage,
+    VirtualDevice,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -21,7 +22,14 @@ pub enum Cmd {
     UpdateConfig(String, BTreeMap<String, String>),
     Snapshots(String),
     DeleteSnapshot(String, String),
-    CreateAvd { job: u64, name: String, image: String, install_image: bool, device: String, extra: BTreeMap<String, String> },
+    CreateAvd {
+        job: u64,
+        name: String,
+        image: String,
+        install_image: bool,
+        device: String,
+        extra: BTreeMap<String, String>,
+    },
     Disconnect(String),
     DeviceProps(String),
     LoadWizardData,
@@ -29,7 +37,10 @@ pub enum Cmd {
     InstallImage(String),
     Pair(String, String),
     Connect(String),
-    FetchSetupInfo { need_sdk: bool, need_jdk: bool },
+    FetchSetupInfo {
+        need_sdk: bool,
+        need_jdk: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +57,11 @@ pub enum DlState {
 static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub enum Event {
-    Refreshed { virtuals: Vec<VirtualDevice>, physical: Vec<AdbDevice>, adb_error: Option<String> },
+    Refreshed {
+        virtuals: Vec<VirtualDevice>,
+        physical: Vec<AdbDevice>,
+        adb_error: Option<String>,
+    },
     Status(String),
     Error(String),
     Snapshots(String, Vec<String>),
@@ -54,12 +69,23 @@ pub enum Event {
     Images(Vec<SystemImage>),
     Progress(String),
     Props(String, devman_core::DeviceProps),
-    SetupInfo { manifest: Option<Manifest>, jdk: Option<JdkPackage> },
-    SetupProgress { label: String, done: u64, total: Option<u64> },
+    SetupInfo {
+        manifest: Option<Manifest>,
+        jdk: Option<JdkPackage>,
+    },
+    SetupProgress {
+        label: String,
+        done: u64,
+        total: Option<u64>,
+    },
     SetupLog(String),
     SetupDone(Result<(), String>),
     /// Popup state while a system image is downloaded and the AVD created.
-    Download { job: u64, name: String, state: DlState },
+    Download {
+        job: u64,
+        name: String,
+        state: DlState,
+    },
 }
 
 /// Turn a raw sdkmanager progress line into a readable one:
@@ -67,20 +93,45 @@ pub enum Event {
 /// → `ダウンロード中: x86_64-36_r02.zip  99%（804.0 MB / 805.1 MB）残り 1s`.
 /// Lines that are not progress bars are returned unchanged.
 fn friendly_line(line: &str) -> String {
-    let Some(open) = line.find('[') else { return line.to_string() };
-    let Some(close) = line[open..].find(']').map(|c| c + open) else { return line.to_string() };
+    let Some(open) = line.find('[') else {
+        return line.to_string();
+    };
+    let Some(close) = line[open..].find(']').map(|c| c + open) else {
+        return line.to_string();
+    };
     let label = line[..open].trim();
     let rest = line[close + 1..].trim();
-    let Some(pct_end) = rest.find('%') else { return line.to_string() };
+    let Some(pct_end) = rest.find('%') else {
+        return line.to_string();
+    };
     let pct = rest[..pct_end].trim();
     if pct.is_empty() || !pct.chars().all(|c| c.is_ascii_digit()) {
         return line.to_string();
     }
-    let sizes = rest.find('(').and_then(|a| rest[a..].find(')').map(|b| rest[a + 1..a + b].split('/').map(str::trim).collect::<Vec<_>>().join(" / ")));
-    let eta = rest.split("ETA:").nth(1).map(str::trim).filter(|e| !e.is_empty() && !e.chars().all(|c| c == '-'));
+    let sizes = rest.find('(').and_then(|a| {
+        rest[a..].find(')').map(|b| {
+            rest[a + 1..a + b]
+                .split('/')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
+    });
+    let eta = rest
+        .split("ETA:")
+        .nth(1)
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.chars().all(|c| c == '-'));
     let (verb, name) = match label.strip_prefix("Unzipping") {
         Some(n) => ("展開中", n.trim().trim_end_matches('.')),
-        None => ("ダウンロード中", label.trim_start_matches('.').rsplit('/').next().unwrap_or(label)),
+        None => (
+            "ダウンロード中",
+            label
+                .trim_start_matches('.')
+                .rsplit('/')
+                .next()
+                .unwrap_or(label),
+        ),
     };
     let mut out = format!("{verb}: {name}  {pct}%");
     if let Some(sz) = sizes {
@@ -95,8 +146,18 @@ fn friendly_line(line: &str) -> String {
 /// `... 42% ...` in a tool output line → 0.42.
 fn percent_of(line: &str) -> Option<f32> {
     let end = line.find('%')?;
-    let digits: String = line[..end].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
-    digits.parse::<f32>().ok().map(|p| (p / 100.0).clamp(0.0, 1.0))
+    let digits: String = line[..end]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits
+        .parse::<f32>()
+        .ok()
+        .map(|p| (p / 100.0).clamp(0.0, 1.0))
 }
 
 pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
@@ -132,7 +193,9 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     let log = bridge.log_path(&n);
                     for _ in 0..24 {
                         std::thread::sleep(std::time::Duration::from_millis(500));
-                        if let Some(msg) = std::fs::read(&log).ok().and_then(|b| devman_core::bridge::diagnose_emulator_log(&String::from_utf8_lossy(&b))) {
+                        if let Some(msg) = std::fs::read(&log).ok().and_then(|b| {
+                            devman_core::bridge::diagnose_emulator_log(&String::from_utf8_lossy(&b))
+                        }) {
                             send(Event::Error(format!("{n}: {msg}")));
                             break;
                         }
@@ -141,8 +204,14 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
             }
             Cmd::Stop(s) => ok(bridge.stop(&s), format!("{s} を停止しました")),
             Cmd::Delete(n) => ok(bridge.delete_avd(&n), format!("{n} を削除しました")),
-            Cmd::Duplicate(a, b) => ok(bridge.duplicate_avd(&a, &b).map(|_| ()), format!("{b} を作成しました")),
-            Cmd::UpdateConfig(n, u) => ok(bridge.update_avd_config(&n, &u), format!("{n} の設定を保存しました")),
+            Cmd::Duplicate(a, b) => ok(
+                bridge.duplicate_avd(&a, &b).map(|_| ()),
+                format!("{b} を作成しました"),
+            ),
+            Cmd::UpdateConfig(n, u) => ok(
+                bridge.update_avd_config(&n, &u),
+                format!("{n} の設定を保存しました"),
+            ),
             Cmd::Snapshots(n) => match bridge.list_snapshots(&n) {
                 Ok(v) => send(Event::Snapshots(n, v)),
                 Err(e) => send(Event::Error(e.to_string())),
@@ -154,10 +223,21 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     send(Event::Snapshots(n, v));
                 }
             }
-            Cmd::CreateAvd { job, name, image, install_image, device, extra } => {
+            Cmd::CreateAvd {
+                job,
+                name,
+                image,
+                install_image,
+                device,
+                extra,
+            } => {
                 let dl = |state: DlState| {
                     if install_image {
-                        send(Event::Download { job, name: name.clone(), state });
+                        send(Event::Download {
+                            job,
+                            name: name.clone(),
+                            state,
+                        });
                     }
                 };
                 // Only the selected image is downloaded, and only when missing.
@@ -166,8 +246,16 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     dl(DlState::Queued);
                     _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     if !bridge.image_installed(&image) {
-                        dl(DlState::Running { text: format!("{image} をダウンロード中…"), pct: None });
-                        if let Err(e) = bridge.install_image(&image, &mut |l| dl(DlState::Running { text: friendly_line(l), pct: percent_of(l) })) {
+                        dl(DlState::Running {
+                            text: format!("{image} をダウンロード中…"),
+                            pct: None,
+                        });
+                        if let Err(e) = bridge.install_image(&image, &mut |l| {
+                            dl(DlState::Running {
+                                text: friendly_line(l),
+                                pct: percent_of(l),
+                            })
+                        }) {
                             let msg = format!("システムイメージの取得に失敗: {e}");
                             dl(DlState::Failed(msg.clone()));
                             send(Event::Error(msg));
@@ -179,11 +267,17 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 match bridge.create_avd(&name, &image, &device) {
                     Ok(_) => {
                         // avdmanager normalizes the name; settings are applied on top.
-                        let r = if extra.is_empty() { Ok(()) } else { bridge.update_avd_config(&name, &extra) };
+                        let r = if extra.is_empty() {
+                            Ok(())
+                        } else {
+                            bridge.update_avd_config(&name, &extra)
+                        };
                         dl(DlState::Done);
                         match r {
                             Ok(()) => send(Event::Status(format!("{name} を作成しました"))),
-                            Err(e) => send(Event::Error(format!("{name} は作成しましたが設定の反映に失敗: {e}"))),
+                            Err(e) => send(Event::Error(format!(
+                                "{name} は作成しましたが設定の反映に失敗: {e}"
+                            ))),
                         }
                     }
                     Err(e) => {
@@ -202,7 +296,11 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 }
             }
             Cmd::LoadWizardData => {
-                let cache = bridge.log_dir.parent().unwrap_or(&bridge.log_dir).join("cache");
+                let cache = bridge
+                    .log_dir
+                    .parent()
+                    .unwrap_or(&bridge.log_dir)
+                    .join("cache");
                 let (cd, ci) = (cache::load_defs(&cache), cache::load_images(&cache));
                 if !cd.is_empty() {
                     send(Event::Defs(cd));
@@ -225,14 +323,20 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     Err(e) => send(Event::Error(e.to_string())),
                 }
             }
-            Cmd::ListImages => match bridge.list_images_streaming(&mut |l| send(Event::Progress(l.to_string()))) {
-                Ok(i) => {
-                    let cache = bridge.log_dir.parent().unwrap_or(&bridge.log_dir).join("cache");
-                    let _ = cache::save_images(&cache, &i);
-                    send(Event::Images(i));
+            Cmd::ListImages => {
+                match bridge.list_images_streaming(&mut |l| send(Event::Progress(l.to_string()))) {
+                    Ok(i) => {
+                        let cache = bridge
+                            .log_dir
+                            .parent()
+                            .unwrap_or(&bridge.log_dir)
+                            .join("cache");
+                        let _ = cache::save_images(&cache, &i);
+                        send(Event::Images(i));
+                    }
+                    Err(e) => send(Event::Error(e.to_string())),
                 }
-                Err(e) => send(Event::Error(e.to_string())),
-            },
+            }
             Cmd::InstallImage(p) => {
                 let guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let r = bridge.install_image(&p, &mut |l| send(Event::Progress(l.to_string())));
@@ -248,8 +352,16 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
             },
             Cmd::FetchSetupInfo { need_sdk, need_jdk } => {
                 let http = UreqDownloader;
-                let manifest = if need_sdk { installer::fetch_manifest(&http).map(Some) } else { Ok(None) };
-                let jdk = if need_jdk { installer::fetch_jdk(&http).map(Some) } else { Ok(None) };
+                let manifest = if need_sdk {
+                    installer::fetch_manifest(&http).map(Some)
+                } else {
+                    Ok(None)
+                };
+                let jdk = if need_jdk {
+                    installer::fetch_jdk(&http).map(Some)
+                } else {
+                    Ok(None)
+                };
                 match (manifest, jdk) {
                     (Ok(manifest), Ok(jdk)) => send(Event::SetupInfo { manifest, jdk }),
                     (Err(e), _) | (_, Err(e)) => send(Event::Error(e.to_string())),
@@ -285,18 +397,34 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
         let progress = |label: &str| {
             let (tx, label) = (tx.clone(), label.to_string());
             move |d: u64, t: Option<u64>| {
-                let _ = tx.send(Event::SetupProgress { label: label.clone(), done: d, total: t });
+                let _ = tx.send(Event::SetupProgress {
+                    label: label.clone(),
+                    done: d,
+                    total: t,
+                });
             }
         };
         let res = (|| -> std::io::Result<()> {
             if job.vcredist {
                 send(Event::SetupLog("Visual C++ ランタイムをダウンロード中…（インストール時に管理者権限の確認が出ます）".into()));
-                let work = job.sdk_root.parent().unwrap_or(&job.sdk_root).join(".vcredist");
-                installer::install_vcredist(&http, &*job.runner, &work, &mut progress("Visual C++ ランタイム"), &mut |m| send(Event::SetupLog(m.to_string())))?;
+                let work = job
+                    .sdk_root
+                    .parent()
+                    .unwrap_or(&job.sdk_root)
+                    .join(".vcredist");
+                installer::install_vcredist(
+                    &http,
+                    &*job.runner,
+                    &work,
+                    &mut progress("Visual C++ ランタイム"),
+                    &mut |m| send(Event::SetupLog(m.to_string())),
+                )?;
                 if installer::needs_vcredist() {
                     send(Event::SetupLog(format!("注意: インストーラーは成功を返しましたが、ランタイムがまだ見つかりません。ログ: {}", work.join("vcredist.log").display())));
                 } else {
-                    send(Event::SetupLog("Visual C++ ランタイムをインストールしました".into()));
+                    send(Event::SetupLog(
+                        "Visual C++ ランタイムをインストールしました".into(),
+                    ));
                 }
             }
             if let Some(j) = &job.jdk {
@@ -309,13 +437,23 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
             }
             if let Some(manifest) = &job.manifest {
                 std::fs::create_dir_all(&job.sdk_root)?;
-                let inst = SdkInstaller { http: &http, runner: &*job.runner, root: job.sdk_root.clone() };
-                send(Event::SetupLog("Command-line Tools をダウンロード中…".into()));
+                let inst = SdkInstaller {
+                    http: &http,
+                    runner: &*job.runner,
+                    root: job.sdk_root.clone(),
+                };
+                send(Event::SetupLog(
+                    "Command-line Tools をダウンロード中…".into(),
+                ));
                 inst.install_cmdline_tools(manifest, &mut progress("Command-line Tools"))?;
                 send(Event::SetupLog("ライセンスを処理中…".into()));
                 inst.accept_licenses()?;
-                send(Event::SetupLog("platform-tools / emulator をインストール中…".into()));
-                inst.install_packages(&["platform-tools", "emulator"], &mut |l| send(Event::SetupLog(l.to_string())))?;
+                send(Event::SetupLog(
+                    "platform-tools / emulator をインストール中…".into(),
+                ));
+                inst.install_packages(&["platform-tools", "emulator"], &mut |l| {
+                    send(Event::SetupLog(l.to_string()))
+                })?;
             }
             Ok(())
         })();

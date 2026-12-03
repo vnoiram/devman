@@ -18,7 +18,14 @@ pub enum FormFactor {
 }
 
 impl FormFactor {
-    pub const ALL: [FormFactor; 6] = [Self::Phone, Self::Tablet, Self::Wear, Self::Desktop, Self::Tv, Self::Automotive];
+    pub const ALL: [FormFactor; 6] = [
+        Self::Phone,
+        Self::Tablet,
+        Self::Wear,
+        Self::Desktop,
+        Self::Tv,
+        Self::Automotive,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -37,14 +44,26 @@ impl FormFactor {
         let d = device.to_ascii_lowercase();
         if tag.contains("wear") || d.contains("wear") {
             Self::Wear
-        } else if tag.contains("tv") || d.contains("tv_") || d.starts_with("tv") || d.contains("android tv") {
+        } else if tag.contains("tv")
+            || d.contains("tv_")
+            || d.starts_with("tv")
+            || d.contains("android tv")
+        {
             Self::Tv
         } else if tag.contains("automotive") || d.contains("automotive") {
             Self::Automotive
         } else if tag.contains("desktop") || d.contains("desktop") {
             Self::Desktop
-        } else if d.contains("tablet") || d.contains("fold") || d.contains("nexus_7") || d.contains("nexus_9")
-            || d.contains("nexus_10") || d.contains("nexus 7") || d.contains("nexus 9") || d.contains("nexus 10") || d.contains("pixel_c") || d.contains("pixel c")
+        } else if d.contains("tablet")
+            || d.contains("fold")
+            || d.contains("nexus_7")
+            || d.contains("nexus_9")
+            || d.contains("nexus_10")
+            || d.contains("nexus 7")
+            || d.contains("nexus 9")
+            || d.contains("nexus 10")
+            || d.contains("pixel_c")
+            || d.contains("pixel c")
         {
             Self::Tablet
         } else {
@@ -63,7 +82,9 @@ pub fn android_version(api: &str) -> Option<String> {
     if minor.is_empty() || !minor.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    android_version_exact(major).and_then(|v| v.split(' ').next()).map(|v| format!("{v} minor release"))
+    android_version_exact(major)
+        .and_then(|v| v.split(' ').next())
+        .map(|v| format!("{v} minor release"))
 }
 
 fn android_version_exact(api: &str) -> Option<&'static str> {
@@ -137,7 +158,11 @@ pub fn format_size(bytes: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", U[i]) }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
 }
 
 /// Extract an API level / codename from `android-34`, or from a sysdir like
@@ -149,7 +174,12 @@ pub fn api_from_target(s: &str) -> Option<String> {
 }
 
 impl Avd {
-    pub fn from_parts(name: &str, dir: PathBuf, outer: &BTreeMap<String, String>, config: BTreeMap<String, String>) -> Self {
+    pub fn from_parts(
+        name: &str,
+        dir: PathBuf,
+        outer: &BTreeMap<String, String>,
+        config: BTreeMap<String, String>,
+    ) -> Self {
         let get = |k: &str| config.get(k).filter(|v| !v.is_empty()).cloned();
         let sysdir = get("image.sysdir.1");
         let api = sysdir
@@ -158,7 +188,10 @@ impl Avd {
             .or_else(|| outer.get("target").and_then(|t| api_from_target(t)));
         let abi = get("abi.type").or_else(|| {
             sysdir.as_deref().and_then(|s| {
-                s.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().map(|x| x.to_string())
+                s.trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .map(|x| x.to_string())
             })
         });
         let resolution = match (
@@ -219,7 +252,10 @@ impl AvdHome {
         if valid_name(name) {
             Ok(())
         } else {
-            Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid AVD name: {name:?}")))
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid AVD name: {name:?}"),
+            ))
         }
     }
 
@@ -236,7 +272,9 @@ impl AvdHome {
             if path.extension().and_then(|e| e.to_str()) != Some("ini") {
                 continue;
             }
-            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
             if let Ok(avd) = self.load(name) {
                 out.push(avd);
             }
@@ -252,19 +290,30 @@ impl AvdHome {
             Some(p) if Path::new(p).is_dir() => PathBuf::from(p),
             // Fall back (e.g. path was written on another machine).
             _ => match outer.get("path.rel") {
-                Some(rel) => self.root.parent().map(|p| p.join(rel)).unwrap_or_else(|| self.root.join(format!("{name}.avd"))),
+                Some(rel) => self
+                    .root
+                    .parent()
+                    .map(|p| p.join(rel))
+                    .unwrap_or_else(|| self.root.join(format!("{name}.avd"))),
                 None => self.root.join(format!("{name}.avd")),
             },
         };
-        let cfg = fs::read_to_string(dir.join("config.ini")).map(|t| parse_ini(&t)).unwrap_or_default();
+        let cfg = fs::read_to_string(dir.join("config.ini"))
+            .map(|t| parse_ini(&t))
+            .unwrap_or_default();
         Ok(Avd::from_parts(name, dir, &outer, cfg))
     }
 
     fn managed_avd(&self, name: &str) -> io::Result<Avd> {
         let avd = self.load(name)?;
         let expected = self.root.canonicalize()?.join(format!("{name}.avd"));
-        if avd.dir.canonicalize()? != expected || avd.dir.join("config.ini").canonicalize()? != expected.join("config.ini") {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "AVD points outside its managed location"));
+        if avd.dir.canonicalize()? != expected
+            || avd.dir.join("config.ini").canonicalize()? != expected.join("config.ini")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "AVD points outside its managed location",
+            ));
         }
         Ok(avd)
     }
@@ -284,7 +333,10 @@ impl AvdHome {
     pub fn duplicate(&self, src: &str, dst: &str) -> io::Result<Avd> {
         Self::check(dst)?;
         if self.ini_path(dst).exists() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("AVD {dst} already exists")));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("AVD {dst} already exists"),
+            ));
         }
         let avd = self.managed_avd(src)?;
         let new_dir = self.root.join(format!("{dst}.avd"));
@@ -323,7 +375,10 @@ impl AvdHome {
     pub fn update_config(&self, name: &str, updates: &BTreeMap<String, String>) -> io::Result<()> {
         for (k, v) in updates {
             if k.is_empty() || k.contains(['=', '\n', '\r']) || v.contains(['\n', '\r']) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid config entry: {k:?}")));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid config entry: {k:?}"),
+                ));
             }
         }
         let avd = self.managed_avd(name)?;
@@ -351,7 +406,10 @@ impl AvdHome {
         let avd = self.managed_avd(name)?;
         let snapshots = avd.dir.canonicalize()?.join("snapshots");
         if snapshots.canonicalize()? != snapshots {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "redirected snapshot directory"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "redirected snapshot directory",
+            ));
         }
         fs::remove_dir_all(snapshots.join(snapshot))
     }
@@ -362,7 +420,11 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> io::Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let n = name.to_string_lossy();
-        if n == "snapshots" || n == "hardware-qemu.ini" || n.ends_with(".lock") || n == "multiinstance.lock" {
+        if n == "snapshots"
+            || n == "hardware-qemu.ini"
+            || n.ends_with(".lock")
+            || n == "multiinstance.lock"
+        {
             continue;
         }
         let to = dst.join(&name);
@@ -433,7 +495,10 @@ mod tests {
         fs::write(dir.join("hardware-qemu.ini"), "x=1").unwrap();
         fs::write(
             home.join(format!("{name}.ini")),
-            format!("avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{name}.avd\ntarget=android-34\n", dir.display()),
+            format!(
+                "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{name}.avd\ntarget=android-34\n",
+                dir.display()
+            ),
         )
         .unwrap();
     }
@@ -513,9 +578,18 @@ mod tests {
 
     #[test]
     fn form_factor_version_and_size() {
-        assert_eq!(FormFactor::classify(Some("android-tv"), "tv_1080p"), FormFactor::Tv);
-        assert_eq!(FormFactor::classify(Some("android-wear"), "wearos_small_round"), FormFactor::Wear);
-        assert_eq!(FormFactor::classify(Some("google_apis"), "pixel_tablet"), FormFactor::Tablet);
+        assert_eq!(
+            FormFactor::classify(Some("android-tv"), "tv_1080p"),
+            FormFactor::Tv
+        );
+        assert_eq!(
+            FormFactor::classify(Some("android-wear"), "wearos_small_round"),
+            FormFactor::Wear
+        );
+        assert_eq!(
+            FormFactor::classify(Some("google_apis"), "pixel_tablet"),
+            FormFactor::Tablet
+        );
         assert_eq!(FormFactor::classify(None, "pixel_7"), FormFactor::Phone);
         assert_eq!(api_label("34"), "API 34 (Android 14 UpsideDownCake)");
         assert_eq!(api_label("UpsideDownCake"), "API UpsideDownCake");
@@ -530,7 +604,10 @@ mod tests {
     #[test]
     fn api_from_target_cases() {
         assert_eq!(api_from_target("android-34").as_deref(), Some("34"));
-        assert_eq!(api_from_target("system-images/android-UpsideDownCake/google_apis/x86_64/").as_deref(), Some("UpsideDownCake"));
+        assert_eq!(
+            api_from_target("system-images/android-UpsideDownCake/google_apis/x86_64/").as_deref(),
+            Some("UpsideDownCake")
+        );
         assert_eq!(api_from_target("foo"), None);
     }
 }

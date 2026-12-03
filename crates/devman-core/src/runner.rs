@@ -26,10 +26,16 @@ pub trait CommandRunner: Send + Sync {
     fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output>;
     /// Run to completion, reporting each output line (split on `\n` / `\r`,
     /// stderr merged into stdout) as it arrives. Used for progress display.
-    fn run_streaming(&self, program: &Path, args: &[String], on_line: &mut dyn FnMut(&str)) -> io::Result<i32>;
+    fn run_streaming(
+        &self,
+        program: &Path,
+        args: &[String],
+        on_line: &mut dyn FnMut(&str),
+    ) -> io::Result<i32>;
     /// Start detached; the child must survive this process. Output goes to
     /// `log` (truncated) when given, otherwise is discarded.
-    fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()>;
+    fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>)
+        -> io::Result<()>;
 }
 
 /// Runs real processes. `JAVA_HOME` can be pointed at a locally installed
@@ -52,15 +58,24 @@ impl SystemRunner {
 
     fn log(&self, text: &str) {
         use std::io::Write;
-        let Some(path) = self.log_file.read().unwrap().clone() else { return };
+        let Some(path) = self.log_file.read().unwrap().clone() else {
+            return;
+        };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         // Simple rotation so the log cannot grow without bound.
-        if std::fs::metadata(&path).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+        if std::fs::metadata(&path)
+            .map(|m| m.len() > 2_000_000)
+            .unwrap_or(false)
+        {
             let _ = std::fs::rename(&path, path.with_extension("log.1"));
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             let _ = f.write_all(text.as_bytes());
         }
     }
@@ -97,7 +112,10 @@ impl CommandRunner for SystemRunner {
     fn run_with_input(&self, program: &Path, args: &[String], input: &str) -> io::Result<Output> {
         use std::io::Write;
         let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         self.apply_env(&mut cmd);
         no_window(&mut cmd);
         let mut child = cmd.spawn()?;
@@ -122,10 +140,18 @@ impl CommandRunner for SystemRunner {
         Ok(result)
     }
 
-    fn run_streaming(&self, program: &Path, args: &[String], on_line: &mut dyn FnMut(&str)) -> io::Result<i32> {
+    fn run_streaming(
+        &self,
+        program: &Path,
+        args: &[String],
+        on_line: &mut dyn FnMut(&str),
+    ) -> io::Result<i32> {
         use std::io::Read;
         let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         self.apply_env(&mut cmd);
         no_window(&mut cmd);
         let mut child = cmd.spawn()?;
@@ -133,9 +159,12 @@ impl CommandRunner for SystemRunner {
         let mut handles = Vec::new();
         let out = child.stdout.take();
         let err = child.stderr.take();
-        for pipe in [out.map(|p| Box::new(p) as Box<dyn Read + Send>), err.map(|p| Box::new(p) as Box<dyn Read + Send>)]
-            .into_iter()
-            .flatten()
+        for pipe in [
+            out.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            err.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
         {
             let tx = tx.clone();
             handles.push(std::thread::spawn(move || {
@@ -178,7 +207,12 @@ impl CommandRunner for SystemRunner {
         Ok(code)
     }
 
-    fn spawn_detached(&self, program: &Path, args: &[String], log: Option<&Path>) -> io::Result<()> {
+    fn spawn_detached(
+        &self,
+        program: &Path,
+        args: &[String],
+        log: Option<&Path>,
+    ) -> io::Result<()> {
         let mut cmd = Command::new(program);
         cmd.args(args).stdin(Stdio::null());
         self.apply_env(&mut cmd);
@@ -235,11 +269,26 @@ mod log_tests {
         let log = dir.join("devman.log");
         let r = SystemRunner::default();
         r.set_log_file(Some(log.clone()));
-        let out = r.run(Path::new("/bin/sh"), &["-c".into(), "echo out; echo err >&2; exit 3".into()]).unwrap();
+        let out = r
+            .run(
+                Path::new("/bin/sh"),
+                &["-c".into(), "echo out; echo err >&2; exit 3".into()],
+            )
+            .unwrap();
         assert_eq!(out.status, 3);
-        r.run_streaming(Path::new("/bin/sh"), &["-c".into(), "echo line1".into()], &mut |_| {}).unwrap();
+        r.run_streaming(
+            Path::new("/bin/sh"),
+            &["-c".into(), "echo line1".into()],
+            &mut |_| {},
+        )
+        .unwrap();
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains("[exit 3]") && text.contains("out") && text.contains("err") && text.contains("line1"));
+        assert!(
+            text.contains("[exit 3]")
+                && text.contains("out")
+                && text.contains("err")
+                && text.contains("line1")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

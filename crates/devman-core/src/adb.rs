@@ -45,7 +45,9 @@ pub fn parse_adb_devices(out: &str) -> Vec<AdbDevice> {
             continue;
         }
         let mut it = line.split_whitespace();
-        let (Some(serial), Some(state)) = (it.next(), it.next()) else { continue };
+        let (Some(serial), Some(state)) = (it.next(), it.next()) else {
+            continue;
+        };
         let mut d = AdbDevice {
             serial: serial.to_string(),
             state: DeviceState::parse(state),
@@ -106,7 +108,10 @@ mod tests {
 
     #[test]
     fn avd_name() {
-        assert_eq!(parse_avd_name("Pixel_7\r\nOK\r\n").as_deref(), Some("Pixel_7"));
+        assert_eq!(
+            parse_avd_name("Pixel_7\r\nOK\r\n").as_deref(),
+            Some("Pixel_7")
+        );
         assert_eq!(parse_avd_name("OK\n"), None);
     }
 }

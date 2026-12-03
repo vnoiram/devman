@@ -8,7 +8,10 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/devman.ico");
         res.set("ProductName", "devman");
-        res.set("FileDescription", "devman - Android device manager (unofficial)");
+        res.set(
+            "FileDescription",
+            "devman - Android device manager (unofficial)",
+        );
         res.set("LegalCopyright", "Apache-2.0");
         res.compile().expect("embed Windows resources");
     }
