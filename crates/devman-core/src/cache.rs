@@ -14,11 +14,11 @@ pub fn save_images(dir: &Path, images: &[SystemImage]) -> io::Result<()> {
         .iter()
         .map(|i| format!("{}\t{}\t{}\t{}\t{}\t{}\n", clean(&i.package), clean(&i.api), clean(&i.tag), clean(&i.abi), clean(&i.description), i.installed as u8))
         .collect();
-    fs::write(dir.join("images.tsv"), text)
+    fs::write(dir.join("images-v2.tsv"), text)
 }
 
 pub fn load_images(dir: &Path) -> Vec<SystemImage> {
-    let Ok(text) = fs::read_to_string(dir.join("images.tsv")) else { return vec![] };
+    let Ok(text) = fs::read_to_string(dir.join("images-v2.tsv")) else { return vec![] };
     text.lines()
         .filter_map(|l| {
             let c: Vec<&str> = l.split('\t').collect();

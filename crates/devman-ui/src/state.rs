@@ -339,7 +339,7 @@ fn refresh_lists(ui: &MainWindow, st: &State) {
     ui.set_vms(model(vm_rows(st)));
     ui.set_phys(model(phys_rows(st)));
     let mut all: Vec<&SystemImage> = st.images.iter().collect();
-    all.sort_by_key(|i| std::cmp::Reverse(i.api_number()));
+    all.sort_by_key(|i| std::cmp::Reverse(i.api_sort_key()));
     ui.set_images(model(image_rows(&all, None)));
     ui.set_progress_text(ss(&st.progress));
 }
@@ -1088,7 +1088,7 @@ fn wizard_refresh(s: &mut State) {
             .filter(|(_, i)| if w.image_tab == 1 { i.abi.starts_with("x86") } else { !i.abi.starts_with("x86") })
             .map(|(idx, _)| idx)
             .collect();
-        v.sort_by_key(|&idx| std::cmp::Reverse(images[idx].api_number()));
+        v.sort_by_key(|&idx| std::cmp::Reverse(images[idx].api_sort_key()));
         v
     };
     if w.image_tab != 0 {

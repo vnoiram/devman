@@ -95,6 +95,22 @@ impl SystemImage {
         }
     }
 
+    /// Stable release like `34` or `37.2` (no canary/beta/codename suffix).
+    pub fn is_stable(&self) -> bool {
+        !self.api.is_empty() && self.api.chars().all(|c| c.is_ascii_digit() || c == '.') && !self.api.starts_with('.') && !self.api.ends_with('.')
+    }
+
+    /// Sort key: `major * 1000 + minor`; codenames sort as newest.
+    pub fn api_sort_key(&self) -> u64 {
+        if !self.is_stable() {
+            return u64::MAX;
+        }
+        let mut it = self.api.split('.');
+        let major: u64 = it.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+        let minor: u64 = it.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+        major * 1000 + minor
+    }
+
     /// Numeric API (codenames sort as newest).
     pub fn api_number(&self) -> u32 {
         self.api.parse().unwrap_or(u32::MAX)
@@ -119,9 +135,9 @@ pub fn recommended_images(images: &[SystemImage], form: crate::avd::FormFactor, 
     let standard = |t: &str| matches!(t, "google_apis" | "google_apis_playstore" | "android-tv" | "google-tv" | "android-wear" | "android-automotive" | "android-desktop" | "default");
     let abis = runnable_abis(host_abi);
     let attempts: [&dyn Fn(&SystemImage) -> bool; 3] = [
-        &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.api.parse::<u32>().is_ok() && standard(&i.tag),
-        &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.api.parse::<u32>().is_ok(),
-        &|i| i.suits(form) && i.api.parse::<u32>().is_ok(),
+        &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.is_stable() && standard(&i.tag),
+        &|i| abis.contains(&i.abi.as_str()) && i.suits(form) && i.is_stable(),
+        &|i| i.suits(form) && i.is_stable(),
     ];
     for pred in attempts {
         let mut idx: Vec<usize> = (0..images.len()).filter(|&n| pred(&images[n])).collect();
@@ -129,13 +145,13 @@ pub fn recommended_images(images: &[SystemImage], form: crate::avd::FormFactor, 
             continue;
         }
         let rank = |n: usize| abis.iter().position(|a| *a == images[n].abi).unwrap_or(usize::MAX);
-        idx.sort_by_key(|&n| (std::cmp::Reverse(images[n].api_number()), images[n].tag.clone(), rank(n)));
+        idx.sort_by_key(|&n| (std::cmp::Reverse(images[n].api_sort_key()), images[n].tag.clone(), rank(n)));
         // Same API + tag offered in several ABIs: keep the best one.
         idx.dedup_by(|b, a| images[*a].api == images[*b].api && images[*a].tag == images[*b].tag);
-        let mut apis: Vec<u32> = idx.iter().map(|&n| images[n].api_number()).collect();
+        let mut apis: Vec<u64> = idx.iter().map(|&n| images[n].api_sort_key()).collect();
         apis.dedup();
         apis.truncate(KEEP_APIS);
-        idx.retain(|&n| apis.contains(&images[n].api_number()));
+        idx.retain(|&n| apis.contains(&images[n].api_sort_key()));
         return idx;
     }
     vec![]
@@ -433,42 +449,51 @@ pub fn parse_device_definitions(out: &str) -> Vec<DeviceDefinition> {
     v
 }
 
-/// Parse `sdkmanager --list`, keeping only `system-images;...` packages.
+/// Parse `sdkmanager --list`, keeping only `system-images` packages. Handles the
+/// `path | version | description` table as well as the whitespace-aligned form
+/// that uses `/` in paths (`system-images/android-34/google_apis/x86_64   1.0.0   Desc`).
 pub fn parse_sdkmanager_images(out: &str) -> Vec<SystemImage> {
     let mut installed_section = false;
     let mut v: Vec<SystemImage> = Vec::new();
     for line in out.lines() {
         let t = line.trim();
-        if t.starts_with("Installed packages") {
+        let lower = t.to_lowercase();
+        if lower.starts_with("installed packages") {
             installed_section = true;
             continue;
         }
-        if t.starts_with("Available Packages") {
+        if lower.starts_with("available packages") {
             installed_section = false;
             continue;
         }
-        if t.starts_with("Available Updates") {
+        if lower.starts_with("available updates") {
             break;
         }
-        let mut cells: Vec<String> = t.split('|').map(|c| c.trim().to_string()).collect();
-        // Some listings use the path form (system-images/android-34/tag/abi).
-        cells[0] = cells[0].replace('/', ";");
-        if !cells[0].starts_with("system-images;") {
+        let (path, description) = if t.contains('|') {
+            let cells: Vec<&str> = t.split('|').map(|c| c.trim()).collect();
+            (cells[0].to_string(), cells.get(2).copied().unwrap_or("").to_string())
+        } else {
+            let mut it = t.split_whitespace();
+            let path = it.next().unwrap_or("").to_string();
+            let _version = it.next();
+            (path, it.collect::<Vec<_>>().join(" "))
+        };
+        let path = path.replace('/', ";");
+        if !path.starts_with("system-images;") {
             continue;
         }
-        let parts: Vec<&str> = cells[0].split(';').collect();
+        let parts: Vec<&str> = path.split(';').collect();
         if parts.len() != 4 {
             continue;
         }
-        let description = cells.get(2).cloned().unwrap_or_default();
-        if v.iter().any(|i| i.package == cells[0]) {
+        if v.iter().any(|i| i.package == path) {
             continue;
         }
         v.push(SystemImage {
-            package: cells[0].clone(),
             api: parts[1].trim_start_matches("android-").to_string(),
             tag: parts[2].to_string(),
             abi: parts[3].to_string(),
+            package: path,
             description,
             installed: installed_section,
         });
@@ -481,6 +506,18 @@ mod tests {
     use super::*;
     use crate::sdk::Env;
     use std::sync::Mutex;
+
+    #[test]
+    fn parses_whitespace_table_with_lowercase_sections() {
+        let out = "Installed packages:\nemulator    37.3.10    Android Emulator\nsystem-images/android-36/google_apis/x86_64    2.0.0    Google APIs Intel x86_64 Atom System Image\nAvailable packages:\nsystem-images/android-37.2/google_apis_playstore_ps16k/x86_64    7.0.0    16 KB Page Size Google Play\nsystem-images/android-CANARY/google_apis/x86_64    15.0.0    Canary\n";
+        let v = parse_sdkmanager_images(out);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].package, "system-images;android-36;google_apis;x86_64");
+        assert_eq!(v[0].description, "Google APIs Intel x86_64 Atom System Image");
+        assert!(v[0].installed && !v[1].installed && !v[2].installed);
+        assert!(v[1].is_stable() && !v[2].is_stable());
+        assert!(v[1].api_sort_key() > v[0].api_sort_key());
+    }
 
     #[test]
     fn parses_path_form_and_bare_lines() {
