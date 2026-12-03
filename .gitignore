@@ -11,3 +11,4 @@
 .DS_Store
 Thumbs.db
 /.serena/
+.pre-push-check-ignore.md
