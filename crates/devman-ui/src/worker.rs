@@ -249,12 +249,13 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                 };
                 // Refuse up front if the new AVD could not fit at its largest
                 // (data partition + SD card + one RAM snapshot).
-                let room = || {
+                let avd_bytes = {
                     let mut cfg = extra.clone();
                     cfg.entry("hw.ramSize".into())
                         .or_insert_with(|| "2048".into());
-                    bridge.ensure_room(devman_core::settings::estimate_avd_bytes(&cfg))
+                    devman_core::settings::estimate_avd_bytes(&cfg)
                 };
+                let room = || bridge.ensure_room(avd_bytes);
                 if let Err(e) = room() {
                     dl(DlState::Failed(e.to_string()));
                     send(Event::Error(e.to_string()));
@@ -270,12 +271,16 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                             text: format!("{image} をダウンロード中…"),
                             pct: None,
                         });
-                        if let Err(e) = bridge.install_image(&image, &mut |l| {
-                            dl(DlState::Running {
-                                text: friendly_line(l),
-                                pct: percent_of(l),
+                        // The download keeps the AVD's room free, so it stops as
+                        // soon as image + AVD cannot both fit.
+                        if let Err(e) =
+                            bridge.install_image_reserving(&image, avd_bytes, &mut |l| {
+                                dl(DlState::Running {
+                                    text: friendly_line(l),
+                                    pct: percent_of(l),
+                                })
                             })
-                        }) {
+                        {
                             let msg = format!("システムイメージの取得に失敗: {e}");
                             dl(DlState::Failed(msg.clone()));
                             send(Event::Error(msg));

@@ -309,9 +309,10 @@ pub fn run_sdkmanager_limited(
     counted: &[&Path],
     args: &[String],
     limit: Option<u64>,
+    reserve: u64,
     on_line: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
-    let mut budget = SizeBudget::start(counted, limit)?;
+    let mut budget = SizeBudget::start_reserving(counted, limit, reserve)?;
     let result = runner.run_streaming_until(tool, args, &mut |l| {
         on_line(l);
         budget.as_mut().is_none_or(|b| b.observe(l))
@@ -409,6 +410,7 @@ impl SdkInstaller<'_> {
             &self.counted(),
             &args,
             self.size_limit,
+            0,
             on_line,
         )
     }
@@ -1185,12 +1187,19 @@ mod tests {
         let tool = Path::new("sdkmanager");
         let mut seen = 0;
         let gib = 1u64 << 30;
-        run_sdkmanager_limited(&r, tool, &[&root], &[], Some(3 * gib), &mut |_| seen += 1).unwrap();
+        run_sdkmanager_limited(&r, tool, &[&root], &[], Some(3 * gib), 0, &mut |_| {
+            seen += 1
+        })
+        .unwrap();
         assert_eq!(seen, 2);
-        let e = run_sdkmanager_limited(&r, tool, &[&root], &[], Some(2 * gib), &mut |_| {})
+        let e = run_sdkmanager_limited(&r, tool, &[&root], &[], Some(2 * gib), 0, &mut |_| {})
             .unwrap_err();
         assert!(e.to_string().contains("容量の上限"));
-        run_sdkmanager_limited(&r, tool, &[&root], &[], None, &mut |_| {}).unwrap();
+        run_sdkmanager_limited(&r, tool, &[&root], &[], None, 0, &mut |_| {}).unwrap();
+        // Fits alone, but not together with the AVD that is created afterwards.
+        let e = run_sdkmanager_limited(&r, tool, &[&root], &[], Some(3 * gib), gib, &mut |_| {})
+            .unwrap_err();
+        assert!(e.to_string().contains("作成する AVD 1.0 GB"), "{e}");
         fs::remove_dir_all(root).unwrap();
     }
 

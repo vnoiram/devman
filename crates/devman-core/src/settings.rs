@@ -147,6 +147,9 @@ pub struct SizeBudget {
     /// Size of the counted folders when the operation started.
     pub base: u64,
     pub limit: u64,
+    /// Room kept for what comes after this operation (the AVD to be created
+    /// from a system image being downloaded).
+    pub reserved: u64,
     download_total: u64,
     unzip_total: u64,
 }
@@ -157,6 +160,7 @@ impl SizeBudget {
         Self {
             base: total_size(dirs),
             limit,
+            reserved: 0,
             download_total: 0,
             unzip_total: 0,
         }
@@ -164,10 +168,23 @@ impl SizeBudget {
 
     /// `None` when unlimited. Fails at once if the folders are already at the limit.
     pub fn start(dirs: &[&Path], limit: Option<u64>) -> io::Result<Option<Self>> {
+        Self::start_reserving(dirs, limit, 0)
+    }
+
+    /// Like `start`, keeping `reserved` bytes free for a later step: every
+    /// check counts them as already used.
+    pub fn start_reserving(
+        dirs: &[&Path],
+        limit: Option<u64>,
+        reserved: u64,
+    ) -> io::Result<Option<Self>> {
         let Some(limit) = limit else { return Ok(None) };
-        let b = Self::measure(dirs, limit);
-        if b.base >= limit {
-            return Err(b.exceeded(0));
+        let b = Self {
+            reserved,
+            ..Self::measure(dirs, limit)
+        };
+        if b.base.saturating_add(reserved) >= limit {
+            return Err(b.exceeded(reserved));
         }
         Ok(Some(b))
     }
@@ -177,11 +194,20 @@ impl SizeBudget {
     }
 
     pub fn exceeded(&self, needed: u64) -> io::Error {
+        let detail = if self.reserved > 0 && needed > self.reserved {
+            format!(
+                "（現在 {}、追加で最大 {}: ダウンロード {} + 作成する AVD {}）",
+                gib(self.base),
+                gib(needed),
+                gib(needed - self.reserved),
+                gib(self.reserved)
+            )
+        } else {
+            format!("（現在 {}、追加で最大 {}）", gib(self.base), gib(needed))
+        };
         io::Error::other(format!(
-            "SDK と AVD の合計容量の上限（{}）を超えるため中止しました（現在 {}、追加で最大 {}）。設定で上限を変更するか、不要な AVD やスナップショットを削除してください。",
+            "SDK と AVD の合計容量の上限（{}）を超えるため中止しました{detail}。設定で上限を変更するか、不要な AVD やスナップショットを削除してください。",
             gib(self.limit),
-            gib(self.base),
-            gib(needed)
         ))
     }
 
@@ -209,8 +235,11 @@ impl SizeBudget {
         self.check(self.needed()).is_ok()
     }
 
+    /// Everything this operation may add, the reserved room included.
     pub fn needed(&self) -> u64 {
-        self.download_total.saturating_add(self.unzip_total)
+        self.download_total
+            .saturating_add(self.unzip_total)
+            .saturating_add(self.reserved)
     }
 }
 
@@ -328,5 +357,18 @@ mod tests {
         assert!(b.observe("Unzipping a... [#]  1% ( 1.0 MB/ 1.5 GB) ETA: -----"));
         assert!(!b.observe("Unzipping a... [#]  2% ( 2.0 MB/ 2.1 GB) ETA: -----"));
         assert!(b.check(GIB).is_ok() && b.check(3 * GIB).is_err());
+
+        // Room kept for the AVD counts during the download as well.
+        assert!(SizeBudget::start_reserving(&dirs, Some(3 * GIB), 3 * GIB).is_err());
+        let mut r = SizeBudget::start_reserving(&dirs, Some(3 * GIB), GIB)
+            .unwrap()
+            .unwrap();
+        assert!(r.observe("a.zip [#]  1% ( 1.0 MB/ 1.0 GB) ETA: 9s"));
+        assert!(!r.observe("Unzipping a... [#]  1% ( 1.0 MB/ 1.0 GB) ETA: -----"));
+        let msg = r.exceeded(r.needed()).to_string();
+        assert!(
+            msg.contains("ダウンロード 2.0 GB + 作成する AVD 1.0 GB"),
+            "{msg}"
+        );
     }
 }

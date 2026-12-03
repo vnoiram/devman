@@ -552,6 +552,19 @@ impl ImageCatalog for SdkBridge {
     }
 
     fn install_image(&self, package: &str, on_line: &mut dyn FnMut(&str)) -> io::Result<()> {
+        self.install_image_reserving(package, 0, on_line)
+    }
+}
+
+impl SdkBridge {
+    /// Install a system image, keeping `reserve` bytes free under the size
+    /// limit for the AVD that will be created from it.
+    pub fn install_image_reserving(
+        &self,
+        package: &str,
+        reserve: u64,
+        on_line: &mut dyn FnMut(&str),
+    ) -> io::Result<()> {
         if !package.starts_with("system-images;") {
             return Err(err("system image 以外はインストールできません"));
         }
@@ -564,6 +577,7 @@ impl ImageCatalog for SdkBridge {
             &dirs,
             &[package.to_string()],
             self.size_limit(),
+            reserve,
             on_line,
         )
     }
