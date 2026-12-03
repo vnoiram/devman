@@ -7,8 +7,8 @@ use devman_core::installer::{
 };
 use devman_core::SystemRunner;
 use devman_core::{
-    AdbDevice, AvdRepository, DeviceBridge, ImageCatalog, LaunchOptions, SdkBridge, SystemImage,
-    VirtualDevice,
+    AdbDevice, ArmSupport, Availability, AvdRepository, DeviceBridge, ImageCatalog, SdkBridge,
+    SystemImage, VirtualDevice, VmKey,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 pub enum Cmd {
     Refresh,
-    Launch(String, LaunchOptions),
     Stop(String),
     Delete(String),
     Duplicate(String, String),
@@ -93,6 +92,47 @@ pub enum Event {
         name: String,
         state: DlState,
     },
+    /// QEMU VMs (running?) and containers (running? `None` = unknown).
+    Others {
+        qemu: Vec<(devman_core::qemu::QemuVm, bool)>,
+        containers: Vec<(devman_core::container::ContainerVm, Option<bool>)>,
+        error: Option<String>,
+    },
+    /// Host checks for the diagnostics and the wizard's method cards.
+    HostInfo {
+        lines: Vec<String>,
+        accel: bool,
+        qemu: Availability,
+        container: Availability,
+    },
+    /// ARM support checked on a running device (`gen` discards stale results).
+    ArmChecked {
+        key: VmKey,
+        gen: u64,
+        support: ArmSupport,
+    },
+    /// The package has no native code for the device: ask before installing.
+    ApkMismatch {
+        serial: String,
+        path: PathBuf,
+        abis: Vec<String>,
+        device: Vec<String>,
+    },
+    /// Text to show in the log window.
+    Text {
+        title: String,
+        text: String,
+    },
+    FeatureResult(Result<String, String>),
+    Webcams(Vec<String>),
+    CtrSize(String, String),
+    BtStatus {
+        python: Option<PathBuf>,
+        installed: bool,
+        emulator: Option<String>,
+    },
+    BtLog(String),
+    BtDongles(Result<Vec<devman_core::btbridge::Dongle>, String>),
 }
 
 /// Turn a raw sdkmanager progress line into a readable one:
@@ -188,25 +228,6 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                         adb_error,
                     }),
                     Err(e) => send(Event::Error(e.to_string())),
-                }
-            }
-            Cmd::Launch(n, o) => {
-                let r = bridge.launch(&n, &o);
-                let started = r.is_ok();
-                ok(r, format!("{n} を起動しました"));
-                if started {
-                    // The emulator fails fast (e.g. no hardware acceleration) and only
-                    // says so in its log; surface that instead of a silent no-op.
-                    let log = bridge.log_path(&n);
-                    for _ in 0..24 {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        if let Some(msg) = std::fs::read(&log).ok().and_then(|b| {
-                            devman_core::bridge::diagnose_emulator_log(&String::from_utf8_lossy(&b))
-                        }) {
-                            send(Event::Error(format!("{n}: {msg}")));
-                            break;
-                        }
-                    }
                 }
             }
             Cmd::Stop(s) => ok(bridge.stop(&s), format!("{s} を停止しました")),

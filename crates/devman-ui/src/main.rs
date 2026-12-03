@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ext;
+mod filepick;
 mod state;
 mod worker;
 
@@ -77,8 +79,14 @@ fn main() -> Result<(), slint::PlatformError> {
     if log_on {
         eprintln!("log: {}", log_file.display());
     }
+    // Bluetooth bridges left by a devman that did not exit cleanly.
+    if let Some(d) = st.borrow().data_dir() {
+        devman_core::btbridge::cleanup_stale(d);
+    }
+    let bt = st.borrow().bt_manager();
     state::wire(&ui, &st);
     state::sync_diagnostics(&ui, &st.borrow());
+    state::request_host_checks(&st);
     eprintln!("{}", ui.get_diag_text());
 
     // Worker events are applied on the UI thread.
@@ -111,5 +119,7 @@ fn main() -> Result<(), slint::PlatformError> {
         );
     }
     state::request_refresh(&ui, &st);
-    ui.run()
+    let r = ui.run();
+    bt.lock().unwrap_or_else(|e| e.into_inner()).stop_all();
+    r
 }

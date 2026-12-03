@@ -1,18 +1,27 @@
 //! Glue between the Slint UI and devman-core.
 
+mod backends;
+
+use crate::ext::{self, ExtCmd};
 use crate::worker::{self, Cmd, DlState, Event, SetupJob};
 use crate::*;
 use devman_core::avd::android_version;
 use devman_core::bridge::DeviceDefinition;
+use devman_core::btbridge::BridgeManager;
+use devman_core::container::ContainerVm;
 use devman_core::installer::{self, JdkPackage, Manifest, VcRedistPackage};
+use devman_core::qemu::QemuVm;
 use devman_core::settings::{self as cfg, Settings};
 use devman_core::{
     api_label, format_size, AdbDevice, DeviceBridge, DeviceProps, DeviceState, FormFactor,
     LaunchOptions, SystemImage, VirtualDevice,
 };
+use devman_core::{ArmSupport, Availability, Backend, VmKey};
 use slint::{ModelRc, SharedString, VecModel};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 type Shared = Rc<RefCell<State>>;
 
@@ -174,7 +183,15 @@ struct SetupCtx {
 
 struct WizardCtx {
     win: WizardDialog,
+    /// 0 = method; AVD 1–3; QEMU / container 1.
     step: i32,
+    backend: Backend,
+    /// QEMU / container settings.
+    form: Vec<EditField>,
+    form_pushed: bool,
+    form_error: String,
+    /// The user confirmed an image this host cannot boot.
+    unbootable_ok: bool,
     category: i32,
     search: String,
     device: Option<usize>,
@@ -186,6 +203,18 @@ struct WizardCtx {
     visible_defs: Vec<usize>,
     visible_images: Vec<usize>,
     last_click: Option<(i32, std::time::Instant)>,
+}
+
+struct FeatCtx {
+    win: FeaturesDialog,
+    key: VmKey,
+}
+
+struct BtCtx {
+    win: BluetoothDialog,
+    avd: String,
+    dongles: Vec<devman_core::btbridge::Dongle>,
+    log: Vec<String>,
 }
 
 pub struct State {
@@ -224,6 +253,30 @@ pub struct State {
     /// Logging forced on by `DEVMAN_LOG_DIR` (debug launchers).
     log_forced: bool,
     settings_win: Option<SettingsDialog>,
+    /// `<data dir>` (QEMU VMs, containers, Bumble, caches).
+    data_dir: Option<PathBuf>,
+    qemu: Vec<(QemuVm, bool)>,
+    containers: Vec<(ContainerVm, Option<bool>)>,
+    others_error: Option<String>,
+    others_refreshing: bool,
+    /// 0 = all, else `Backend::ALL[i - 1]`.
+    backend_filter: usize,
+    arm_only: bool,
+    /// Extra diagnostics (acceleration, QEMU, container conditions).
+    host_lines: Vec<String>,
+    accel: bool,
+    avail_qemu: Availability,
+    avail_ctr: Availability,
+    /// Latest ARM check per device; older results are discarded.
+    arm_gen: HashMap<VmKey, u64>,
+    next_gen: u64,
+    /// Checked ARM support of containers (not stored on disk).
+    ctr_arm: HashMap<String, ArmSupport>,
+    bt: Arc<Mutex<BridgeManager>>,
+    /// AVDs seen running with a Bluetooth bridge (stop it when they exit).
+    bt_seen: HashSet<String>,
+    features: Option<FeatCtx>,
+    bt_win: Option<BtCtx>,
 }
 
 fn java_missing_for(env: &Env) -> bool {
@@ -244,6 +297,13 @@ impl State {
     ) -> Self {
         let java_missing = java_missing_for(&env);
         let vc_missing = installer::needs_vcredist();
+        let data_dir = env
+            .bundled_sdk_dir()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let bt = Arc::new(Mutex::new(BridgeManager::new(
+            data_dir.as_deref().unwrap_or(Path::new(".")),
+        )));
         Self {
             bridge,
             runner,
@@ -278,7 +338,34 @@ impl State {
             log_file: None,
             log_forced: false,
             settings_win: None,
+            data_dir,
+            qemu: vec![],
+            containers: vec![],
+            others_error: None,
+            others_refreshing: false,
+            backend_filter: 0,
+            arm_only: false,
+            host_lines: vec![],
+            accel: false,
+            avail_qemu: Availability::NeedsSetup(vec!["確認中…".into()]),
+            avail_ctr: Availability::NeedsSetup(vec!["確認中…".into()]),
+            arm_gen: HashMap::new(),
+            next_gen: 1,
+            ctr_arm: HashMap::new(),
+            bt,
+            bt_seen: HashSet::new(),
+            features: None,
+            bt_win: None,
         }
+    }
+
+    /// Bluetooth bridges started by this window (stopped when devman exits).
+    pub fn bt_manager(&self) -> Arc<Mutex<BridgeManager>> {
+        self.bt.clone()
+    }
+
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     /// Use the saved settings and apply them to the runner and bridge.
@@ -310,6 +397,28 @@ impl State {
 
     fn send(&self, cmd: Cmd) {
         worker::spawn(self.bridge.clone(), cmd, self.tx.clone());
+    }
+
+    fn ext_ctx(&self) -> ext::Ctx {
+        ext::Ctx {
+            bridge: self.bridge.clone(),
+            runner: self.runner.clone(),
+            data_dir: self.data_dir.clone(),
+            settings: self.settings.clone(),
+            bt: self.bt.clone(),
+        }
+    }
+
+    fn send_ext(&self, cmd: ExtCmd) {
+        ext::spawn(self.ext_ctx(), cmd, self.tx.clone());
+    }
+
+    /// New generation for an ARM check of `key`; earlier pending results become stale.
+    fn arm_generation(&mut self, key: &VmKey) -> u64 {
+        let g = self.next_gen;
+        self.next_gen += 1;
+        self.arm_gen.insert(key.clone(), g);
+        g
     }
 
     fn sdk_install_dir(&self) -> Option<PathBuf> {
@@ -379,7 +488,57 @@ pub fn sync_diagnostics(ui: &MainWindow, st: &State) {
         ));
     }
     lines.extend(d.problems());
+    lines.extend(st.host_lines.iter().cloned());
     ui.set_diag_text(ss(lines.join("\n")));
+}
+
+/// `<backend key>:<name>` used by the UI rows.
+fn row_key(backend: Backend, name: &str) -> String {
+    format!("{}:{name}", backend.key())
+}
+
+fn parse_key(key: &str) -> Option<VmKey> {
+    let (b, n) = key.split_once(':')?;
+    Some(VmKey::new(Backend::from_key(b)?, n))
+}
+
+fn avd_row(v: &VirtualDevice) -> VmRow {
+    let a = &v.avd;
+    let mut sub = Vec::new();
+    if let Some((w, h)) = a.resolution {
+        sub.push(format!("{w} × {h}"));
+    }
+    if let Some(d) = a.density {
+        sub.push(format!("{d} dpi"));
+    }
+    if let Some(r) = a.ram_mb {
+        sub.push(format!("RAM {r} MB"));
+    }
+    if a.play_store {
+        sub.push("Play Store".into());
+    }
+    if let Some(s) = &v.running_serial {
+        sub.push(s.clone());
+    }
+    VmRow {
+        key: ss(row_key(Backend::AndroidEmulator, &a.name)),
+        name: ss(&a.name),
+        title: ss(&a.display_name),
+        subtitle: ss(sub.join(" · ")),
+        kind: ss(a.form_factor.label()),
+        api: ss(a
+            .api
+            .as_deref()
+            .map(api_short)
+            .unwrap_or_else(|| "?".into())),
+        abi: ss(a.abi.as_deref().unwrap_or("?")),
+        size: ss(format_size(a.disk_size)),
+        running: v.running_serial.is_some(),
+        backend: Backend::AndroidEmulator.index(),
+        arm: v.arm.code(),
+        arm_label: ss(v.arm.badge()),
+        accel: ss(""),
+    }
 }
 
 fn vm_rows(st: &State) -> Vec<VmRow> {
@@ -389,7 +548,12 @@ fn vm_rows(st: &State) -> Vec<VmRow> {
     } else {
         FormFactor::ALL.get(st.filter - 1).copied()
     };
-    st.virtuals
+    let backend = st
+        .backend_filter
+        .checked_sub(1)
+        .and_then(|i| Backend::ALL.get(i).copied());
+    let mut rows: Vec<(VmRow, bool)> = st
+        .virtuals
         .iter()
         .filter(|v| form.is_none_or(|f| v.avd.form_factor == f))
         .filter(|v| {
@@ -397,46 +561,28 @@ fn vm_rows(st: &State) -> Vec<VmRow> {
                 || v.avd.display_name.to_lowercase().contains(&q)
                 || v.avd.name.to_lowercase().contains(&q)
         })
-        .map(|v| {
-            let a = &v.avd;
-            let mut sub = Vec::new();
-            if let Some((w, h)) = a.resolution {
-                sub.push(format!("{w} × {h}"));
-            }
-            if let Some(d) = a.density {
-                sub.push(format!("{d} dpi"));
-            }
-            if let Some(r) = a.ram_mb {
-                sub.push(format!("RAM {r} MB"));
-            }
-            if a.play_store {
-                sub.push("Play Store".into());
-            }
-            if let Some(s) = &v.running_serial {
-                sub.push(s.clone());
-            }
-            VmRow {
-                name: ss(&a.name),
-                title: ss(&a.display_name),
-                subtitle: ss(sub.join(" · ")),
-                kind: ss(a.form_factor.label()),
-                api: ss(a
-                    .api
-                    .as_deref()
-                    .map(api_short)
-                    .unwrap_or_else(|| "?".into())),
-                abi: ss(a.abi.as_deref().unwrap_or("?")),
-                size: ss(format_size(a.disk_size)),
-                running: v.running_serial.is_some(),
-            }
-        })
+        .map(|v| (avd_row(v), v.arm.runs_arm64()))
+        .collect();
+    // QEMU VMs and containers have no form factor: shown under "All types" and Phone.
+    if form.is_none_or(|f| f == FormFactor::Phone) {
+        rows.extend(
+            backends::other_rows(st)
+                .into_iter()
+                .filter(|(r, _)| q.is_empty() || r.name.to_lowercase().contains(&q)),
+        );
+    }
+    rows.into_iter()
+        .filter(|(r, _)| backend.is_none_or(|b| r.backend == b.index()))
+        .filter(|(_, arm)| !st.arm_only || *arm)
+        .map(|(r, _)| r)
         .collect()
 }
 
 fn phys_rows(st: &State) -> Vec<PhysRow> {
+    let own = backends::own_serials(st);
     st.physical
         .iter()
-        .filter(|d| !d.is_emulator())
+        .filter(|d| !d.is_emulator() && !own.contains(&d.serial))
         .map(|d| {
             let p = st.props.get(&d.serial);
             let title = match p {
@@ -480,11 +626,16 @@ fn image_rows(images: &[&SystemImage], selected: Option<&str>) -> Vec<ImageRow> 
             installed: i.installed,
             selected: selected == Some(i.package.as_str()),
             package: ss(&i.package),
+            arm: ss(devman_core::armcompat::arm_column(
+                &devman_core::armcompat::image_arm_support(i),
+            )),
+            note: ss(devman_core::armcompat::image_note(i, host_abi())),
         })
         .collect()
 }
 
 fn refresh_lists(ui: &MainWindow, st: &State) {
+    backends::sync_features(st);
     ui.set_vms(model(vm_rows(st)));
     ui.set_phys(model(phys_rows(st)));
     let mut all: Vec<&SystemImage> = st.images.iter().collect();
@@ -495,12 +646,21 @@ fn refresh_lists(ui: &MainWindow, st: &State) {
 
 pub fn request_refresh(ui: &MainWindow, st: &Shared) {
     let mut s = st.borrow_mut();
+    if !s.others_refreshing {
+        s.others_refreshing = true;
+        s.send_ext(ExtCmd::Others);
+    }
     if s.refreshing {
         return;
     }
     s.refreshing = true;
     s.send(Cmd::Refresh);
     let _ = ui;
+}
+
+/// Host checks for the diagnostics and the wizard (once at start-up, and on demand).
+pub fn request_host_checks(st: &Shared) {
+    st.borrow().send_ext(ExtCmd::HostChecks);
 }
 
 fn set_status(ui: &MainWindow, msg: impl AsRef<str>) {
@@ -539,31 +699,66 @@ pub fn wire(ui: &MainWindow, st: &Shared) {
             }
         }
     });
+    ui.on_backend_filter_changed({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move |i| {
+            st.borrow_mut().backend_filter = i.max(0) as usize;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_vms(model(vm_rows(&st.borrow())));
+            }
+        }
+    });
+    ui.on_arm_only_changed({
+        let (weak, st) = (ui.as_weak(), st.clone());
+        move |on| {
+            st.borrow_mut().arm_only = on;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_vms(model(vm_rows(&st.borrow())));
+            }
+        }
+    });
     ui.on_launch({
         let st = st.clone();
-        move |name, mode| {
-            let opts = LaunchOptions {
-                cold_boot: mode == 1,
-                wipe_data: mode == 2,
-                ..Default::default()
-            };
-            st.borrow().send(Cmd::Launch(name.to_string(), opts));
+        move |key, mode| {
+            let Some(key) = parse_key(&key) else { return };
+            match key.backend {
+                Backend::AndroidEmulator => launch_avd(
+                    &st,
+                    &key.name,
+                    LaunchOptions {
+                        cold_boot: mode == 1,
+                        wipe_data: mode == 2,
+                        ..Default::default()
+                    },
+                ),
+                _ => backends::launch_other(&st, &key, mode),
+            }
         }
     });
     ui.on_halt({
         let st = st.clone();
-        move |name| {
+        move |key| {
+            let Some(key) = parse_key(&key) else { return };
             let s = st.borrow();
-            if let Some(serial) = s.avd(&name).and_then(|v| v.running_serial.clone()) {
-                s.send(Cmd::Stop(serial));
+            match key.backend {
+                Backend::AndroidEmulator => {
+                    if let Some(serial) = s.avd(&key.name).and_then(|v| v.running_serial.clone()) {
+                        s.send(Cmd::Stop(serial));
+                    }
+                }
+                _ => backends::halt_other(&s, &key),
             }
         }
     });
     ui.on_more({
         let (weak, st) = (ui.as_weak(), st.clone());
-        move |name, action| {
+        move |key, action| {
+            let Some(key) = parse_key(&key) else { return };
             if let Some(ui) = weak.upgrade() {
-                more_action(&ui, &st, name.as_str(), action.as_str());
+                match key.backend {
+                    Backend::AndroidEmulator => more_action(&ui, &st, &key.name, action.as_str()),
+                    _ => backends::more_other(&ui, &st, &key, action.as_str()),
+                }
             }
         }
     });
@@ -658,8 +853,27 @@ fn more_action(ui: &MainWindow, st: &Shared, name: &str, action: &str) {
         }
         "logs" => open_log(st, name),
         "delete" => open_delete(ui, st, name),
+        "apk" | "features" | "verify-arm" | "bluetooth" => {
+            backends::guest_action(ui, st, &VmKey::new(Backend::AndroidEmulator, name), action)
+        }
         _ => {}
     }
+}
+
+/// Start an AVD (Bluetooth bridge, microphone from its profile) and check
+/// ARM support once it has booted when the image is expected to translate.
+fn launch_avd(st: &Shared, name: &str, opts: LaunchOptions) {
+    let mut s = st.borrow_mut();
+    let key = VmKey::new(Backend::AndroidEmulator, name);
+    let verify = s
+        .avd(name)
+        .is_some_and(|v| v.arm == ArmSupport::LikelyTranslated)
+        .then(|| s.arm_generation(&key));
+    s.send_ext(ExtCmd::LaunchAvd {
+        name: name.to_string(),
+        opts,
+        verify,
+    });
 }
 
 // ---------------------------------------------------------------------- events
@@ -673,6 +887,7 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
         } => {
             let wanted: Vec<String> = {
                 let mut s = st.borrow_mut();
+                backends::stop_finished_bridges(&mut s, &virtuals);
                 s.virtuals = virtuals;
                 s.physical = physical;
                 s.refreshing = false;
@@ -790,6 +1005,17 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             ui.set_phys(model(phys_rows(&st.borrow())));
         }
         Event::SetupInfo { manifest, jdk, vc } => setup_info(st, manifest, jdk, vc),
+        Event::Others { .. }
+        | Event::HostInfo { .. }
+        | Event::ArmChecked { .. }
+        | Event::ApkMismatch { .. }
+        | Event::Text { .. }
+        | Event::FeatureResult(_)
+        | Event::Webcams(_)
+        | Event::CtrSize(..)
+        | Event::BtStatus { .. }
+        | Event::BtLog(_)
+        | Event::BtDongles(_) => backends::handle(ui, st, ev),
         Event::SetupProgress { label, done, total } => {
             if let Some(sc) = &st.borrow().setup {
                 let frac = total
@@ -1048,13 +1274,14 @@ fn open_snapshots(st: &Shared, name: &str) {
     win.on_boot({
         let (st, name) = (st.clone(), name.to_string());
         move |snap| {
-            st.borrow().send(Cmd::Launch(
-                name.clone(),
+            launch_avd(
+                &st,
+                &name,
                 LaunchOptions {
                     snapshot: Some(snap.to_string()),
                     ..Default::default()
                 },
-            ))
+            )
         }
     });
     win.on_remove({
@@ -1204,6 +1431,9 @@ fn open_settings(st: &Shared) {
             .map(|p| p.display().to_string())
             .unwrap_or_default()));
         win.set_limit_text(ss(s.settings.disk_limit_gib.to_string()));
+        win.set_qemu_path(ss(&s.settings.qemu_path));
+        win.set_scrcpy_path(ss(&s.settings.scrcpy_path));
+        win.set_distro(ss(&s.settings.container_distro));
         win.set_counted_paths(ss(s
             .bridge
             .counted_dirs()
@@ -1222,10 +1452,20 @@ fn open_settings(st: &Shared) {
                 ));
                 return;
             };
+            let distro = w.get_distro().trim().to_string();
+            if !backends::valid_distro(&distro) {
+                w.set_error(ss(
+                    "WSL のディストリビューション名には英数字と . _ - だけを使ってください",
+                ));
+                return;
+            }
             let mut s = st.borrow_mut();
             let new = Settings {
                 log_enabled: w.get_log_enabled(),
                 disk_limit_gib: limit,
+                qemu_path: w.get_qemu_path().trim().to_string(),
+                scrcpy_path: w.get_scrcpy_path().trim().to_string(),
+                container_distro: distro,
                 ..s.settings.clone()
             };
             if let Some(path) = &s.settings_path {
@@ -1238,6 +1478,8 @@ fn open_settings(st: &Shared) {
             s.apply_settings();
             let _ = w.hide();
             s.settings_win = None;
+            // QEMU / scrcpy / WSL settings change what the host checks find.
+            s.send_ext(ExtCmd::HostChecks);
         }
     });
     win.on_delete_logs({
@@ -1511,17 +1753,29 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
     }
     on!(on_previous, (), |w: &mut WizardCtx| w.step =
         (w.step - 1).max(0));
+    backends::wire_wizard(&win, st);
     {
         let st = st.clone();
         win.on_next(move || {
+            // An arm64 image cannot boot on this host: confirm before going on.
+            if backends::confirm_unbootable(&st) {
+                return;
+            }
             let mut s = st.borrow_mut();
             let defs = s.defs.clone();
+            let ram =
+                devman_core::hostcheck::default_ram_mb(devman_core::hostcheck::physical_memory());
+            let data_dir = s.data_dir.clone();
             if let Some(w) = &mut s.wizard {
                 w.step += 1;
-                if w.step == 1 {
-                    w.image = None;
+                if w.step == 1 && w.backend != Backend::AndroidEmulator {
+                    backends::init_form(w, data_dir.as_deref());
                 }
                 if w.step == 2 {
+                    w.image = None;
+                    w.unbootable_ok = false;
+                }
+                if w.step == 3 {
                     let dev = w.device.and_then(|i| defs.get(i));
                     let api = w
                         .image
@@ -1546,12 +1800,13 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
                             .collect();
                     }
                     if w.fields.is_empty() {
-                        w.fields = fields_from(
-                            &WIZARD_DEFAULTS
-                                .iter()
-                                .map(|(k, v)| (k.to_string(), v.to_string()))
-                                .collect(),
-                        );
+                        let mut defaults: BTreeMap<String, String> = WIZARD_DEFAULTS
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect();
+                        // RAM by the host's memory (3 GB, or 4 GB with 16 GB or more).
+                        defaults.insert("hw.ramSize".into(), ram.to_string());
+                        w.fields = fields_from(&defaults);
                         w.fields_pushed = false;
                     }
                 }
@@ -1562,6 +1817,15 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
     {
         let st = st.clone();
         win.on_finish(move || {
+            if st
+                .borrow()
+                .wizard
+                .as_ref()
+                .is_some_and(|w| w.backend != Backend::AndroidEmulator)
+            {
+                backends::finish_other(&st);
+                return;
+            }
             let mut s = st.borrow_mut();
             let defs = s.defs.clone();
             if let Some(w) = s.wizard.take() {
@@ -1596,9 +1860,17 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
     let _ = win.show();
     {
         let mut s = st.borrow_mut();
+        let backend = Backend::from_key(&s.settings.last_backend)
+            .filter(|b| backends::backend_usable(&s, *b))
+            .unwrap_or_default();
         s.wizard = Some(WizardCtx {
             win,
             step: 0,
+            backend,
+            form: vec![],
+            form_pushed: false,
+            form_error: String::new(),
+            unbootable_ok: false,
             category: 0,
             search: String::new(),
             device: None,
@@ -1614,10 +1886,12 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
         wizard_refresh(&mut s);
     }
     st.borrow().send(Cmd::LoadWizardData);
+    request_host_checks(st);
 }
 
 /// Push wizard state (filtered lists, flags) into the dialog.
 fn wizard_refresh(s: &mut State) {
+    let avail = &backends::Avail::of(s);
     let State {
         wizard,
         defs,
@@ -1667,6 +1941,8 @@ fn wizard_refresh(s: &mut State) {
         .map(|d| d.form_factor())
         .unwrap_or(FormFactor::Phone);
     let mut vis: Vec<usize> = if w.image_tab == 0 {
+        devman_core::armcompat::arm_images(images, form)
+    } else if w.image_tab == 1 {
         devman_core::bridge::recommended_images(images, form, host_abi())
     } else {
         let mut v: Vec<usize> = images
@@ -1674,7 +1950,7 @@ fn wizard_refresh(s: &mut State) {
             .enumerate()
             .filter(|(_, i)| i.suits(form))
             .filter(|(_, i)| {
-                if w.image_tab == 1 {
+                if w.image_tab == 2 {
                     i.abi.starts_with("x86")
                 } else {
                     !i.abi.starts_with("x86")
@@ -1685,7 +1961,7 @@ fn wizard_refresh(s: &mut State) {
         v.sort_by_key(|&idx| std::cmp::Reverse(images[idx].api_sort_key()));
         v
     };
-    if w.image_tab != 0 {
+    if w.image_tab >= 2 {
         vis.dedup();
     }
     w.visible_images = vis;
@@ -1696,6 +1972,8 @@ fn wizard_refresh(s: &mut State) {
         "システムイメージ一覧を読み込み中…（sdkmanager と Java が必要です）".to_string()
     } else if images.is_empty() {
         "システムイメージが見つかりませんでした（ネットワークや sdkmanager の出力を確認してください）".to_string()
+    } else if w.visible_images.is_empty() && w.image_tab == 0 {
+        "ARM アプリに対応する x86_64 の Google APIs / Google Play イメージ（API 30 以上）が一覧にありません".to_string()
     } else if w.visible_images.is_empty() {
         format!("このタブに該当するイメージがありません（全 {} 件。他のタブを確認してください）", images.len())
     } else {
@@ -1714,14 +1992,31 @@ fn wizard_refresh(s: &mut State) {
         .unwrap_or("-")));
     w.win.set_image_label(ss(w.image.as_deref().unwrap_or("-")));
     // Replacing the model while the user types would reset the inputs, so push once.
-    if w.step == 2 && !w.fields_pushed {
+    if w.step == 3 && !w.fields_pushed {
         w.win.set_fields(fields_model(&w.fields));
         w.fields_pushed = true;
     }
-    w.win.set_can_next(match w.step {
-        0 => w.device.is_some(),
-        1 => w.image.is_some(),
-        _ => !w.name.trim().is_empty(),
+    let selected = w
+        .image
+        .as_deref()
+        .and_then(|p| images.iter().find(|i| i.package == p));
+    w.win.set_image_warning(ss(
+        match selected {
+            Some(i) if devman_core::armcompat::arm64_unbootable_on_x86(i, host_abi()) => {
+                "このイメージは arm64 です。x86_64 のホストでは起動できません（ARM アプリには「ARM アプリ対応」タブの x86_64 イメージを使ってください）"
+            }
+            _ => "",
+        },
+    ));
+    w.win.set_backend(w.backend.index());
+    w.win.set_cards(model(backends::cards(avail)));
+    backends::refresh_form(w);
+    w.win.set_can_next(match (w.step, w.backend) {
+        (0, b) => avail.usable(b),
+        (1, Backend::AndroidEmulator) => w.device.is_some(),
+        (2, _) => w.image.is_some(),
+        (3, _) => !w.name.trim().is_empty(),
+        _ => backends::form_ready(w),
     });
 }
 
@@ -1748,12 +2043,14 @@ mod tests {
     }
 
     fn sample_avd(name: &str, tag: &str) -> VirtualDevice {
+        let sysdir = format!("system-images/android-34/{tag}/x86_64/");
         let cfg: BTreeMap<String, String> = [
             ("hw.ramSize", "2048"),
             ("hw.lcd.width", "1080"),
             ("hw.lcd.height", "2400"),
             ("abi.type", "x86_64"),
             ("tag.id", tag),
+            ("image.sysdir.1", &sysdir),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1856,15 +2153,21 @@ mod tests {
         ui.invoke_filter_changed(1); // Phone
         assert_eq!(ui.get_vms().row_count(), 1);
 
-        ui.invoke_more("Pixel_7".into(), "details".into());
+        ui.invoke_more("avd:Pixel_7".into(), "details".into());
         assert!(st.borrow().details.is_some());
-        ui.invoke_more("Pixel_7".into(), "edit".into());
+        ui.invoke_more("avd:Pixel_7".into(), "edit".into());
         assert!(st.borrow().edit.is_some());
-        ui.invoke_more("Pixel_7".into(), "duplicate".into());
-        ui.invoke_more("Pixel_7".into(), "delete".into());
-        ui.invoke_more("Pixel_7".into(), "snapshots".into());
-        ui.invoke_more("Pixel_7".into(), "logs".into());
+        ui.invoke_more("avd:Pixel_7".into(), "duplicate".into());
+        ui.invoke_more("avd:Pixel_7".into(), "delete".into());
+        ui.invoke_more("avd:Pixel_7".into(), "snapshots".into());
+        ui.invoke_more("avd:Pixel_7".into(), "logs".into());
         assert!(st.borrow().log.is_some());
+        ui.invoke_more("avd:Pixel_7".into(), "features".into());
+        assert!(st.borrow().features.is_some());
+        ui.invoke_more("avd:Pixel_7".into(), "bluetooth".into());
+        assert!(st.borrow().bt_win.is_some());
+        // Unknown keys are ignored.
+        ui.invoke_more("Pixel_7".into(), "details".into());
     }
 
     #[test]
@@ -1896,16 +2199,31 @@ mod tests {
         // Clone the handle: callbacks borrow the shared state mutably.
         let win = st.borrow().wizard.as_ref().unwrap().win.clone_strong();
         use slint::Model;
+        // Step 0: the method; the AVD card is chosen by default.
+        assert_eq!(win.get_step(), 0);
+        assert_eq!(win.get_cards().row_count(), 3);
+        assert_eq!(win.get_backend(), 0);
+        win.invoke_select_backend(0);
+        win.invoke_next();
+        assert_eq!(win.get_step(), 1);
         assert_eq!(win.get_defs().row_count(), 1);
         assert!(!win.get_can_next());
         win.invoke_select_def(0);
         assert!(win.get_can_next());
         win.invoke_next();
-        assert_eq!(win.get_step(), 1);
+        assert_eq!(win.get_step(), 2);
+        // The ARM tab lists the x86_64 Google APIs image (API 30+).
+        assert_eq!(win.get_image_tab(), 0);
+        assert_eq!(win.get_images().row_count(), 1);
+        assert!(win.get_images().row_data(0).unwrap().arm.contains('?'));
         win.invoke_select_image(0);
         assert!(win.get_can_next());
         win.invoke_next();
+        assert_eq!(win.get_step(), 3);
         assert_eq!(win.get_name(), "pixel_7_API_34");
+        // RAM from the host's memory, not a fixed 2 GB.
+        let ram = st.borrow().wizard.as_ref().unwrap().fields[0].value.clone();
+        assert!(ram == "3072" || ram == "4096", "{ram}");
         win.invoke_finish();
         assert!(st.borrow().wizard.is_none());
         drop(rx);
@@ -1957,6 +2275,220 @@ mod tests {
         assert!(win.get_done() && !win.get_running());
         assert!(win.get_result().starts_with("セットアップが完了しました。"));
         assert!(win.get_log().ends_with(win.get_result().as_str()));
+    }
+
+    fn sample_container(name: &str, port: u16, translation: bool) -> ContainerVm {
+        ContainerVm {
+            name: name.into(),
+            id: "00ff".into(),
+            distro: "Ubuntu".into(),
+            engine: "E".into(),
+            image: "devman/redroid-arm:36-7".into(),
+            port,
+            width: 1080,
+            height: 1920,
+            dpi: 420,
+            memory_mb: 0,
+            translation,
+            binfmt: false,
+            props: vec![],
+        }
+    }
+
+    #[test]
+    fn backends_share_names_and_filter() {
+        let (ui, st, _rx) = setup();
+        handle_event(
+            &ui,
+            &st,
+            Event::Refreshed {
+                virtuals: vec![
+                    sample_avd("Pixel", "google_apis"),
+                    sample_avd("Plain", "default"),
+                ],
+                physical: vec![
+                    AdbDevice {
+                        serial: "127.0.0.1:5601".into(),
+                        state: DeviceState::Device,
+                        raw_state: "device".into(),
+                        model: None,
+                        product: None,
+                        device: None,
+                        transport_id: None,
+                    },
+                    AdbDevice {
+                        serial: "R5:5555".into(),
+                        state: DeviceState::Device,
+                        raw_state: "device".into(),
+                        model: None,
+                        product: None,
+                        device: None,
+                        transport_id: None,
+                    },
+                ],
+                adb_error: None,
+            },
+        );
+        handle_event(
+            &ui,
+            &st,
+            Event::Others {
+                qemu: vec![],
+                containers: vec![(sample_container("Pixel", 5601, true), Some(true))],
+                error: None,
+            },
+        );
+        use slint::Model;
+        let rows: Vec<VmRow> = ui.get_vms().iter().collect();
+        assert_eq!(rows.len(), 3);
+        // Same name, different backends: different keys and badges.
+        let pixel: Vec<&VmRow> = rows.iter().filter(|r| r.name == "Pixel").collect();
+        assert_eq!(pixel.len(), 2);
+        assert_ne!(pixel[0].key, pixel[1].key);
+        let ctr = rows.iter().find(|r| r.key == "container:Pixel").unwrap();
+        assert_eq!(ctr.backend, 2);
+        assert!(ctr.running);
+        assert_eq!(ctr.arm_label, "ARM64 ? 未確認");
+        let avd = rows.iter().find(|r| r.key == "avd:Pixel").unwrap();
+        assert_eq!(avd.backend, 0);
+        assert_eq!(avd.arm, ArmSupport::LikelyTranslated.code());
+        assert_eq!(
+            parse_key(&avd.key),
+            Some(VmKey::new(Backend::AndroidEmulator, "Pixel"))
+        );
+        // The container's adb serial is not a physical device.
+        let phys: Vec<PhysRow> = ui.get_phys().iter().collect();
+        assert_eq!(phys.len(), 1);
+        assert_eq!(phys[0].serial, "R5:5555");
+
+        ui.invoke_backend_filter_changed(3); // containers
+        assert_eq!(ui.get_vms().row_count(), 1);
+        ui.invoke_backend_filter_changed(0);
+        ui.invoke_arm_only_changed(true);
+        // The plain AOSP image runs no arm64 apps.
+        assert_eq!(ui.get_vms().row_count(), 2);
+        ui.invoke_arm_only_changed(false);
+
+        // A checked result updates the badge; a stale one is ignored.
+        let key = VmKey::new(Backend::Container, "Pixel");
+        let old = st.borrow_mut().arm_generation(&key);
+        let new = st.borrow_mut().arm_generation(&key);
+        handle_event(
+            &ui,
+            &st,
+            Event::ArmChecked {
+                key: key.clone(),
+                gen: old,
+                support: ArmSupport::None,
+            },
+        );
+        assert!(!st.borrow().ctr_arm.contains_key("Pixel"));
+        handle_event(
+            &ui,
+            &st,
+            Event::ArmChecked {
+                key,
+                gen: new,
+                support: ArmSupport::Translated {
+                    bridge: "libndk_translation.so".into(),
+                },
+            },
+        );
+        let ctr = ui
+            .get_vms()
+            .iter()
+            .find(|r| r.key == "container:Pixel")
+            .unwrap();
+        assert_eq!(ctr.arm_label, "ARM64 ✓ 変換");
+
+        // Container menu actions open their windows.
+        ui.invoke_more("container:Pixel".into(), "details".into());
+        assert!(st
+            .borrow()
+            .details
+            .as_ref()
+            .unwrap()
+            .get_heading()
+            .contains("Pixel"));
+        handle_event(&ui, &st, Event::CtrSize("Pixel".into(), "2.1GB".into()));
+        let d = st.borrow().details.as_ref().unwrap().get_summary();
+        assert!(d.iter().any(|kv| kv.v == "2.1GB"));
+        ui.invoke_more("container:Pixel".into(), "features".into());
+        assert_eq!(st.borrow().features.as_ref().unwrap().win.get_backend(), 2);
+        assert!(st.borrow().features.as_ref().unwrap().win.get_running());
+    }
+
+    #[test]
+    fn wizard_method_cards_and_container_form() {
+        let (ui, st, _rx) = setup();
+        ui.invoke_create_device();
+        let win = st.borrow().wizard.as_ref().unwrap().win.clone_strong();
+        use slint::Model;
+        handle_event(
+            &ui,
+            &st,
+            Event::HostInfo {
+                lines: vec!["コンテナ: test".into()],
+                accel: true,
+                qemu: Availability::NeedsSetup(vec!["QEMU".into()]),
+                container: Availability::Unsupported("no".into()),
+            },
+        );
+        assert!(ui.get_diag_text().contains("コンテナ: test"));
+        let cards: Vec<MethodCard> = win.get_cards().iter().collect();
+        assert_eq!(cards[1].status, 1);
+        assert_eq!(cards[2].status, 2);
+        // Unusable backends cannot be chosen.
+        win.invoke_select_backend(2);
+        assert_eq!(win.get_backend(), 0);
+        win.invoke_select_backend(1);
+        assert_eq!(win.get_backend(), 0);
+
+        handle_event(
+            &ui,
+            &st,
+            Event::HostInfo {
+                lines: vec![],
+                accel: true,
+                qemu: Availability::Ready,
+                container: Availability::Ready,
+            },
+        );
+        win.invoke_select_backend(2);
+        assert_eq!(win.get_backend(), 2);
+        assert_eq!(st.borrow().settings.last_backend, "container");
+        assert!(win.get_can_next());
+        win.invoke_next();
+        assert_eq!(win.get_step(), 1);
+        assert_eq!(win.get_last_step(), 1);
+        assert!(win.get_form_fields().row_count() >= 8);
+        // Translation is on by default: privileged + license consent needed.
+        assert!(win.get_needs_license() && !win.get_needs_binfmt());
+        assert!(!win.get_can_next());
+        win.set_consent_privileged(true);
+        win.invoke_consent_changed();
+        assert!(!win.get_can_next());
+        win.set_consent_license(true);
+        win.invoke_consent_changed();
+        assert!(win.get_can_next());
+        // binfmt_misc needs its own consent.
+        win.invoke_form_edited(2, "する".into());
+        assert!(win.get_needs_binfmt() && !win.get_can_next());
+        win.invoke_form_edited(2, "しない".into());
+        // Invalid values keep the wizard open with a message.
+        win.invoke_form_edited(0, "bad name".into());
+        win.invoke_finish();
+        assert!(st.borrow().wizard.is_some());
+        assert!(!win.get_form_error().is_empty());
+
+        // QEMU: a missing ISO is reported.
+        win.invoke_previous();
+        win.invoke_select_backend(1);
+        win.invoke_next();
+        assert_eq!(win.get_backend(), 1);
+        win.invoke_form_edited(6, "/no/such.iso".into());
+        win.invoke_finish();
+        assert!(win.get_form_error().contains("ISO"));
     }
 
     #[test]
@@ -2093,12 +2625,68 @@ mod snapshot {
                 adb_error: None,
             },
         );
+        handle_event(
+            &ui,
+            &st,
+            Event::Others {
+                qemu: vec![(
+                    devman_core::qemu::QemuVm {
+                        name: "arm64-guest".into(),
+                        arch: devman_core::qemu::Arch::Aarch64,
+                        memory_mb: 4096,
+                        cpus: 4,
+                        disk: devman_core::qemu::Disk::Managed,
+                        iso: None,
+                        adb_port: Some(5655),
+                        dir: tmp.join("q"),
+                    },
+                    false,
+                )],
+                containers: vec![(
+                    ContainerVm {
+                        name: "redroid16_with_a_rather_long_name_for_layout".into(),
+                        id: "00ff".into(),
+                        distro: "Ubuntu".into(),
+                        engine: "E".into(),
+                        image: "devman/redroid-arm:36-7".into(),
+                        port: 5601,
+                        width: 1080,
+                        height: 1920,
+                        dpi: 420,
+                        memory_mb: 4096,
+                        translation: true,
+                        binfmt: false,
+                        props: vec![],
+                    },
+                    Some(true),
+                )],
+                error: None,
+            },
+        );
         ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
         ui.show().unwrap();
         let wins = WINDOWS.with(|l| l.borrow().clone());
         save(&dir, "main-virtual", &wins[0], 1100, 720);
+        // Minimum width: titles and badges must not overlap.
+        ui.window().set_size(slint::LogicalSize::new(860.0, 600.0));
+        save(&dir, "main-virtual-860", &wins[0], 860, 600);
+        ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
 
+        handle_event(
+            &ui,
+            &st,
+            Event::HostInfo {
+                lines: vec![],
+                accel: true,
+                qemu: Availability::NeedsSetup(vec![
+                    "QEMU をインストールし、設定でフォルダを指定してください".into(),
+                ]),
+                container: Availability::Unsupported("binder が使えません".into()),
+            },
+        );
         ui.invoke_create_device();
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "wizard-0", wins.last().unwrap(), 920, 740);
         handle_event(
             &ui,
             &st,
@@ -2118,9 +2706,67 @@ mod snapshot {
             ]),
         );
         let wiz = st.borrow().wizard.as_ref().unwrap().win.clone_strong();
+        wiz.invoke_next();
         wiz.invoke_select_def(0);
         let wins = WINDOWS.with(|l| l.borrow().clone());
-        save(&dir, "wizard-1", wins.last().unwrap(), 900, 720);
+        save(&dir, "wizard-1", wins.last().unwrap(), 920, 740);
+        let img = |api: &str, tag: &str, abi: &str, installed: bool| SystemImage {
+            package: format!("system-images;android-{api};{tag};{abi}"),
+            api: api.into(),
+            tag: tag.into(),
+            abi: abi.into(),
+            description: String::new(),
+            installed,
+        };
+        handle_event(
+            &ui,
+            &st,
+            Event::Images(vec![
+                img("36", "google_apis_playstore", "x86_64", true),
+                img("36", "google_apis", "x86_64", false),
+                img("36", "google_apis_ps16k", "x86_64", false),
+                img("35", "google_apis", "x86_64", false),
+                img("36", "google_apis", "arm64-v8a", false),
+            ]),
+        );
+        wiz.invoke_next();
+        wiz.invoke_select_image(0);
+        save(&dir, "wizard-2-arm", wins.last().unwrap(), 920, 740);
+        wiz.invoke_cancel();
+
+        handle_event(
+            &ui,
+            &st,
+            Event::HostInfo {
+                lines: vec![],
+                accel: true,
+                qemu: Availability::Ready,
+                container: Availability::Ready,
+            },
+        );
+        ui.invoke_create_device();
+        let wiz = st.borrow().wizard.as_ref().unwrap().win.clone_strong();
+        wiz.invoke_select_backend(2);
+        wiz.invoke_next();
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "wizard-container", wins.last().unwrap(), 920, 740);
+        wiz.invoke_cancel();
+
+        ui.invoke_more("avd:Pixel_7_API_34".into(), "features".into());
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "features", wins.last().unwrap(), 680, 760);
+        ui.invoke_more("avd:Pixel_7_API_34".into(), "bluetooth".into());
+        handle_event(
+            &ui,
+            &st,
+            Event::BtStatus {
+                python: Some("C:/Python312/python.exe".into()),
+                installed: false,
+                emulator: Some("35.4.9".into()),
+            },
+        );
+        let wins = WINDOWS.with(|l| l.borrow().clone());
+        save(&dir, "bluetooth", wins.last().unwrap(), 720, 780);
 
         ui.invoke_open_setup();
         let manifest = Manifest { license_text: "Terms and Conditions\n\nThis is the Android Software Development Kit License Agreement\n\n1. Introduction ...".into(), cmdline_tools: installer::Archive { url: "u".into(), size: 148 << 20, sha1: "s".into() } };

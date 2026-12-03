@@ -14,6 +14,24 @@ Android SDK の CLI ツール（`emulator` / `adb` / `avdmanager` / `sdkmanager`
 - システムイメージ一覧とインストール（進捗表示）
 - スナップショット一覧・削除、エミュレータのログ表示
 - Wi-Fi ペアリング（`adb pair` / `adb connect`）
+- 実行方式の選択（Android Emulator / QEMU 直接 / コンテナ）と、一覧での方式バッジ・ARM アプリ対応バッジ・方式フィルター
+- ARM（arm64）アプリ: x86_64 の Google APIs / Google Play イメージ（API 30 以上）の変換を使う「ARM アプリ対応」タブ。起動後に `ro.dalvik.vm.native.bridge` と変換ライブラリの実在を確認して「ARM64 ✓ 変換」と表示
+- APK / APKS / XAPK / APKM のインストール（端末の ABI・API・画面密度・言語に合う分割 APK を選択。暗号化・OBB 付きは対象外）
+- 機能パネル: 位置情報・画面の向き・SMS・Web カメラ・マイク・ファイル送信
+- Bluetooth ブリッジ（実験的）: USB ドングルを [Bumble](https://github.com/google/bumble) 経由で AVD に接続
+
+## ほかの実行方式（実験的）
+- **QEMU 直接**: 自分で用意したゲスト（arm64 など）を QEMU で起動します。QEMU は利用者が導入し、設定でフォルダを指定します。制御は名前付きパイプ（Windows）/ Unix ソケットの QMP で、TCP は使いません。
+- **コンテナ**: Redroid（Android 16）を WSL2 内の Docker Engine で動かします。前提（devman は自動では変更しません）:
+  - binder を有効にした WSL2 カーネル（`.wslconfig` の `kernel=`）
+  - 対象ディストリビューション内のローカル Docker Engine（リモート接続・リモートビルダーは不可）
+  - adb（SDK）と、画面表示には [scrcpy](https://github.com/Genymobile/scrcpy)
+  - ARM 変換を使う場合は、SDK に API 36 の x86_64 Google APIs / Google Play イメージ。変換ファイルを WSL 内で読み取り専用で取り出し、ダイジェスト固定のベースイメージに重ねてローカルでビルドします。**作ったイメージは push しないでください**（SDK の構成物を含みます。この使い方がライセンス上許されるかは利用者が判断してください）。
+
+  コンテナとボリュームは `devman-` の名前と `devman.managed=1`・`devman.id` ラベルの両方があるものだけを操作します。adb のポートは 127.0.0.1 にだけ公開します。コンテナは `--privileged` で動きます。ARM 実行ファイルの binfmt_misc 登録（WSL2 の VM 全体に影響）は既定で無効です。
+
+## Bluetooth ブリッジ（実験的）
+専用の USB Bluetooth ドングルのドライバーを WinUSB に切り替え（Zadig、手動）、行のメニューの「Bluetooth…」から Bumble（ハッシュ固定の依存関係で venv に導入）を入れてドングルを割り当てます。エミュレーター 33.1.4.0 以上と Python 3.11 以上が必要です。ブリッジは AVD の起動時に開始し、終了時に止めます。
 
 ## セットアップ（SDK / JDK / Visual C++ ランタイム）
 不足しているコンポーネントは、アプリ内からライセンスを表示し、コンポーネントごとに個別に同意したうえでダウンロード・導入できます。
@@ -38,6 +56,7 @@ Android SDK の CLI ツール（`emulator` / `adb` / `avdmanager` / `sdkmanager`
   - 起動: すでに上限を超えていれば起動しない
 
   データ領域やスナップショットは実行中のエミュレータが増やすため止められません。余裕を持った値にしてください。メッセージと設定画面には、フォルダごとの使用量も表示します。
+- **QEMU のフォルダ / scrcpy の実行ファイル / コンテナ用 WSL**: 空欄なら自動検索（既定のディストリビューション）。
 
 ## インストーラー（Windows）
 `installer/devman.iss`（Inno Setup）で、ユーザー単位（`%LOCALAPPDATA%\Programs\devman`）のインストーラーを作成できます。CI で成果物として生成されます。
@@ -53,8 +72,9 @@ AVD ホーム: `ANDROID_AVD_HOME` → `ANDROID_USER_HOME/avd` → `~/.android/av
 
 ## テスト
 ```
-cargo test -p devman-core
+cargo test
 ```
+画面のスナップショット（目視確認用）: `SNAP_DIR=/path/to/dir cargo test -p devman-ui snapshot -- --ignored`
 
 ## ライセンス
 Apache-2.0

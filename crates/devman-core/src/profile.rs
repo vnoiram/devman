@@ -138,6 +138,10 @@ impl Profile {
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }
+
+    pub fn set_feature_bool(&mut self, key: &str, value: bool) {
+        self.features.insert(key.to_string(), Value::Bool(value));
+    }
 }
 
 fn same_sysdir(a: &str, b: &str) -> bool {

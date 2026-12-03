@@ -713,6 +713,24 @@ impl ContainerOps<'_> {
         Ok(format!("{}{}", out.stdout, out.stderr))
     }
 
+    /// Running state of every devman container in one call:
+    /// management id → running.
+    pub fn states(&self) -> io::Result<std::collections::HashMap<String, bool>> {
+        let filter = format!("label={LABEL_MANAGED}=1");
+        let out = check(
+            self.wsl.docker(&[
+                "ps",
+                "-a",
+                "--filter",
+                &filter,
+                "--format",
+                "{{.Names}}|{{.State}}|{{.Label \"devman.id\"}}",
+            ])?,
+            "docker ps",
+        )?;
+        Ok(parse_states(&out.stdout))
+    }
+
     /// Size of the data volume (`docker system df -v`; slow, for details only).
     pub fn volume_size(&self, vm: &ContainerVm) -> io::Result<Option<String>> {
         let out = check(
@@ -721,6 +739,18 @@ impl ContainerOps<'_> {
         )?;
         Ok(parse_volume_size(&out.stdout, &vm.volume()))
     }
+}
+
+/// `name|state|id` lines → management id → running (only `devman-` names).
+pub fn parse_states(out: &str) -> std::collections::HashMap<String, bool> {
+    out.lines()
+        .filter_map(|l| {
+            let mut p = l.trim().splitn(3, '|');
+            let (name, state, id) = (p.next()?, p.next()?, p.next()?);
+            (name.starts_with("devman-") && !id.is_empty())
+                .then(|| (id.to_string(), state == "running"))
+        })
+        .collect()
 }
 
 /// Size column of a volume in `docker system df -v`.
@@ -1076,5 +1106,9 @@ pub(crate) mod tests {
             Some("2.1GB")
         );
         assert_eq!(parse_volume_size(df, "nope"), None);
+        let s = parse_states("devman-r16|running|0123abcd\ndevman-x|exited|ff\nother|running|aa\ndevman-y|running|\n");
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.get("0123abcd"), Some(&true));
+        assert_eq!(s.get("ff"), Some(&false));
     }
 }
