@@ -229,7 +229,8 @@ pub struct SdkBridge {
     pub avd_home: AvdHome,
     pub log_dir: PathBuf,
     runner: Arc<dyn CommandRunner>,
-    /// SDK folder limit in bytes, 0 = unlimited. Shared with rebuilt bridges.
+    /// Limit for the SDK and AVD folders together in bytes, 0 = unlimited.
+    /// Shared with rebuilt bridges.
     size_limit: Arc<AtomicU64>,
     /// Keep raw tool output (e.g. `sdkmanager --list`) in `log_dir`.
     raw_logs: Arc<AtomicBool>,
@@ -257,13 +258,40 @@ impl SdkBridge {
         }
     }
 
-    /// Upper bound for the SDK folder in bytes (`None` = unlimited).
+    /// Upper bound for the SDK and AVD folders together (`None` = unlimited).
     pub fn set_size_limit(&self, limit: Option<u64>) {
         self.size_limit.store(limit.unwrap_or(0), Ordering::Relaxed);
     }
 
     pub fn size_limit(&self) -> Option<u64> {
         Some(self.size_limit.load(Ordering::Relaxed)).filter(|&l| l > 0)
+    }
+
+    /// Folders that count toward the size limit: the SDK and the AVD home.
+    pub fn counted_dirs(&self) -> Vec<PathBuf> {
+        self.diag
+            .sdk
+            .iter()
+            .map(|s| s.path.clone())
+            .chain(std::iter::once(self.avd_home.root.clone()))
+            .collect()
+    }
+
+    /// Current size of the counted folders.
+    pub fn disk_usage(&self) -> u64 {
+        let dirs = self.counted_dirs();
+        crate::settings::total_size(&dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+    }
+
+    /// Fail if adding `extra` bytes would exceed the size limit (with
+    /// `extra == 0`: if the folders are already over it).
+    pub fn ensure_room(&self, extra: u64) -> io::Result<()> {
+        let dirs = self.counted_dirs();
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        match self.size_limit() {
+            Some(limit) => crate::settings::SizeBudget::measure(&dirs, limit).check(extra),
+            None => Ok(()),
+        }
     }
 
     pub fn set_raw_logs(&self, on: bool) {
@@ -320,6 +348,9 @@ impl AvdRepository for SdkBridge {
         self.avd_home.delete(name)
     }
     fn duplicate_avd(&self, src: &str, dst: &str) -> io::Result<Avd> {
+        // The copy needs as much room as the original takes now.
+        let size = crate::settings::dir_size(&self.avd_home.load(src)?.dir);
+        self.ensure_room(size)?;
         self.avd_home.duplicate(src, dst)
     }
     fn update_avd_config(&self, name: &str, updates: &BTreeMap<String, String>) -> io::Result<()> {
@@ -403,6 +434,9 @@ impl DeviceBridge for SdkBridge {
 
     fn launch(&self, avd_name: &str, opts: &LaunchOptions) -> io::Result<()> {
         self.avd_home.load(avd_name)?; // validates the name
+                                       // A running emulator grows its disk images; do not start one when the
+                                       // folders are already over the limit.
+        self.ensure_room(0)?;
         let emu = self.tool(Tool::Emulator)?;
         let args = build_launch_args(avd_name, opts);
         self.runner
@@ -522,16 +556,12 @@ impl ImageCatalog for SdkBridge {
             return Err(err("system image 以外はインストールできません"));
         }
         let tool = self.tool(Tool::SdkManager)?;
-        let sdk_root = self
-            .diag
-            .sdk
-            .as_ref()
-            .map(|s| s.path.clone())
-            .ok_or_else(|| err("SDK が見つかりません"))?;
+        let dirs = self.counted_dirs();
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         crate::installer::run_sdkmanager_limited(
             &*self.runner,
             tool,
-            &sdk_root,
+            &dirs,
             &[package.to_string()],
             self.size_limit(),
             on_line,
@@ -913,6 +943,40 @@ mod tests {
         let v = b.list_virtual().unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].running_serial.as_deref(), Some("emulator-5554"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn size_limit_covers_sdk_and_avds() {
+        let m = Arc::new(Mock::default());
+        let (b, base) = bridge("limit", m.clone());
+        let used = b.disk_usage();
+        assert!(used > 0);
+        // Unlimited by default.
+        b.ensure_room(u64::MAX / 2).unwrap();
+
+        // Room for exactly what is there now: nothing more fits.
+        b.set_size_limit(Some(used));
+        b.ensure_room(0).unwrap();
+        assert!(b.ensure_room(1).is_err());
+        // Copying an AVD needs its current size.
+        let e = b.duplicate_avd("Pixel_7", "Copy").unwrap_err();
+        assert!(e.to_string().contains("容量の上限"));
+        assert!(!base.join("avd/Copy.avd").exists());
+
+        // Already over the limit: no new emulator is started.
+        b.set_size_limit(Some(used - 1));
+        let opts = LaunchOptions::default();
+        assert!(b.launch("Pixel_7", &opts).is_err());
+        assert!(m.calls.lock().unwrap().is_empty());
+
+        // Plenty of room again.
+        b.set_size_limit(Some(used * 10));
+        b.duplicate_avd("Pixel_7", "Copy").unwrap();
+        b.launch("Pixel_7", &opts).unwrap();
+        // The limit is kept by a rebuilt bridge.
+        let rebuilt = b.rebuild(b.diag.clone());
+        assert_eq!(rebuilt.size_limit(), Some(used * 10));
         std::fs::remove_dir_all(base).unwrap();
     }
 

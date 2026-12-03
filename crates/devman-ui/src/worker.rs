@@ -39,7 +39,7 @@ pub enum Cmd {
     InstallImage(String),
     Pair(String, String),
     Connect(String),
-    MeasureSdk,
+    MeasureDisk,
     FetchSetupInfo {
         need_sdk: bool,
         need_jdk: bool,
@@ -85,8 +85,8 @@ pub enum Event {
     },
     SetupLog(String),
     SetupDone(Result<(), String>),
-    /// Current SDK folder size in bytes (for the settings dialog).
-    SdkUsage(u64),
+    /// Current size of the SDK and AVD folders in bytes (settings dialog).
+    DiskUsage(u64),
     /// Popup state while a system image is downloaded and the AVD created.
     Download {
         job: u64,
@@ -247,6 +247,19 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                         });
                     }
                 };
+                // Refuse up front if the new AVD could not fit at its largest
+                // (data partition + SD card + one RAM snapshot).
+                let room = || {
+                    let mut cfg = extra.clone();
+                    cfg.entry("hw.ramSize".into())
+                        .or_insert_with(|| "2048".into());
+                    bridge.ensure_room(devman_core::settings::estimate_avd_bytes(&cfg))
+                };
+                if let Err(e) = room() {
+                    dl(DlState::Failed(e.to_string()));
+                    send(Event::Error(e.to_string()));
+                    return;
+                }
                 // Only the selected image is downloaded, and only when missing.
                 let _guard;
                 if install_image {
@@ -270,6 +283,12 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                         }
                     }
                     dl(DlState::Creating);
+                }
+                // The image may have used up the room the AVD needs.
+                if let Err(e) = room() {
+                    dl(DlState::Failed(e.to_string()));
+                    send(Event::Error(e.to_string()));
+                    return;
                 }
                 match bridge.create_avd(&name, &image, &device) {
                     Ok(_) => {
@@ -385,11 +404,7 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
                     }
                 }
             }
-            Cmd::MeasureSdk => {
-                if let Some(sdk) = &bridge.diag.sdk {
-                    send(Event::SdkUsage(devman_core::settings::dir_size(&sdk.path)));
-                }
-            }
+            Cmd::MeasureDisk => send(Event::DiskUsage(bridge.disk_usage())),
             Cmd::Connect(hp) => match bridge.connect(&hp) {
                 Ok(m) => send(Event::Status(m)),
                 Err(e) => send(Event::Error(e.to_string())),
@@ -407,8 +422,10 @@ pub struct SetupJob {
     pub vcredist: Option<VcRedistPackage>,
     pub sdk_root: PathBuf,
     pub jdk_dir: PathBuf,
-    /// Upper bound for the SDK folder in bytes (`None` = unlimited).
+    /// Upper bound for the SDK and AVD folders together (`None` = unlimited).
     pub size_limit: Option<u64>,
+    /// AVD folder, counted toward `size_limit`.
+    pub avd_home: PathBuf,
 }
 
 /// Install the requested components. Call only after the user accepted each
@@ -468,6 +485,7 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
                     runner: &*job.runner,
                     root: job.sdk_root.clone(),
                     size_limit: job.size_limit,
+                    also_counted: vec![job.avd_home.clone()],
                 };
                 send(Event::SetupLog(
                     "Command-line Tools をダウンロード中…".into(),

@@ -305,7 +305,7 @@ impl State {
         self.runner
             .set_log_file(self.log_file.clone().filter(|_| on));
         self.bridge.set_raw_logs(on);
-        self.bridge.set_size_limit(self.settings.sdk_limit_bytes());
+        self.bridge.set_size_limit(self.settings.disk_limit_bytes());
     }
 
     fn send(&self, cmd: Cmd) {
@@ -816,10 +816,10 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
                 sc.win.set_log(ss(sc.log.join("\n")));
             }
         }
-        Event::SdkUsage(used) => {
+        Event::DiskUsage(used) => {
             let s = st.borrow();
             if let Some(w) = &s.settings_win {
-                w.set_usage(ss(usage_text(used, s.settings.sdk_limit_bytes())));
+                w.set_usage(ss(usage_text(used, s.settings.disk_limit_bytes())));
             }
         }
         Event::SetupDone(res) => {
@@ -1198,14 +1198,14 @@ fn open_settings(st: &Shared) {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default()));
-        win.set_limit_text(ss(s.settings.sdk_limit_gib.to_string()));
-        win.set_sdk_path(ss(s
+        win.set_limit_text(ss(s.settings.disk_limit_gib.to_string()));
+        win.set_counted_paths(ss(s
             .bridge
-            .diag
-            .sdk
-            .as_ref()
-            .map(|l| l.path.display().to_string())
-            .unwrap_or_default()));
+            .counted_dirs()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")));
     }
     win.on_save({
         let (st, weak) = (st.clone(), win.as_weak());
@@ -1219,7 +1219,7 @@ fn open_settings(st: &Shared) {
             };
             let new = Settings {
                 log_enabled: w.get_log_enabled(),
-                sdk_limit_gib: limit,
+                disk_limit_gib: limit,
             };
             let mut s = st.borrow_mut();
             if let Some(path) = &s.settings_path {
@@ -1265,10 +1265,10 @@ fn open_settings(st: &Shared) {
     win.set_usage(ss("計測中…"));
     let _ = win.show();
     st.borrow_mut().settings_win = Some(win);
-    st.borrow().send(Cmd::MeasureSdk);
+    st.borrow().send(Cmd::MeasureDisk);
 }
 
-/// Text for the settings dialog: current SDK folder size against the limit.
+/// Text for the settings dialog: current SDK + AVD size against the limit.
 fn usage_text(used: u64, limit: Option<u64>) -> String {
     match limit {
         Some(l) => format!("{} / {}", cfg::gib(used), cfg::gib(l)),
@@ -1316,7 +1316,8 @@ fn open_setup(_ui: &MainWindow, st: &Shared, force: bool) {
             };
             let runner = s.runner.clone();
             let tx = s.tx.clone();
-            let size_limit = s.settings.sdk_limit_bytes();
+            let size_limit = s.settings.disk_limit_bytes();
+            let avd_home = s.bridge.avd_home.root.clone();
             if let Some(sc) = &mut s.setup {
                 let Some((manifest, jdk, vc)) = sc.info.clone() else {
                     return;
@@ -1339,6 +1340,7 @@ fn open_setup(_ui: &MainWindow, st: &Shared, force: bool) {
                         sdk_root,
                         jdk_dir,
                         size_limit,
+                        avd_home,
                     },
                     tx,
                 );
@@ -1765,14 +1767,17 @@ mod tests {
         let log = dir.join("logs").join("devman.log");
         st.borrow_mut()
             .configure(Settings::default(), Some(path.clone()), log.clone(), false);
-        assert_eq!(st.borrow().bridge.size_limit(), Some(20 << 30));
+        assert_eq!(st.borrow().bridge.size_limit(), Some(60 << 30));
 
         open_settings(&st);
         let w = st.borrow().settings_win.as_ref().unwrap().clone_strong();
         assert!(!w.get_log_enabled());
-        assert_eq!(w.get_limit_text(), "20");
-        handle_event(&ui, &st, Event::SdkUsage(1 << 30));
-        assert_eq!(w.get_usage(), "1.0 GB / 20.0 GB");
+        assert_eq!(w.get_limit_text(), "60");
+        // Both the SDK and the AVD folder are listed.
+        let avd_home = st.borrow().bridge.avd_home.root.display().to_string();
+        assert!(w.get_counted_paths().contains(&avd_home));
+        handle_event(&ui, &st, Event::DiskUsage(1 << 30));
+        assert_eq!(w.get_usage(), "1.0 GB / 60.0 GB");
 
         // Invalid input is refused and nothing is written.
         w.set_limit_text("abc".into());
@@ -1784,7 +1789,7 @@ mod tests {
         w.invoke_save();
         assert!(st.borrow().settings_win.is_none());
         let saved = Settings::load(&path);
-        assert!(saved.log_enabled && saved.sdk_limit_gib == 5);
+        assert!(saved.log_enabled && saved.disk_limit_gib == 5);
         assert_eq!(st.borrow().bridge.size_limit(), Some(5 << 30));
 
         // Saved logs can be removed from the dialog.
@@ -2142,9 +2147,9 @@ mod snapshot {
         save(&dir, "setup-done", &setup_win, 760, 700);
 
         ui.invoke_open_settings();
-        handle_event(&ui, &st, Event::SdkUsage(3 << 30));
+        handle_event(&ui, &st, Event::DiskUsage(3 << 30));
         let wins = WINDOWS.with(|l| l.borrow().clone());
-        save(&dir, "settings", wins.last().unwrap(), 560, 600);
+        save(&dir, "settings", wins.last().unwrap(), 560, 680);
     }
 }
 

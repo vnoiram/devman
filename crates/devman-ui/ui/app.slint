@@ -635,10 +635,10 @@ export component SettingsDialog inherits Window {
     default-font-family: Style.font;
     icon: @image-url("../assets/icon.png");
     preferred-width: 560px;
-    preferred-height: 600px;
+    preferred-height: 680px;
     in property <bool> log-forced;
     in property <string> log-path;
-    in property <string> sdk-path;
+    in property <string> counted-paths;
     in property <string> usage;
     in property <string> error;
     in property <string> notice;
@@ -674,14 +674,14 @@ export component SettingsDialog inherits Window {
         }
 
         Rectangle { height: 1px; background: Style.line; }
-        Text { text: "SDK フォルダの容量上限"; font-weight: 700; }
+        Text { text: "SDK と AVD の合計容量の上限"; font-weight: 700; }
         HorizontalLayout {
             spacing: 8px;
             LineEdit { text <=> root.limit-text; width: 120px; input-type: number; }
             Text { text: "GB（0 または空欄で無制限）"; vertical-alignment: center; }
         }
         Text {
-            text: "SDK: " + root.sdk-path + "\n使用量: " + root.usage + "\n上限を超えるダウンロード / インストールは開始前または途中で中止します。";
+            text: "対象:\n" + root.counted-paths + "\n使用量: " + root.usage + "\n上限を超える場合、システムイメージのダウンロード（開始前・途中）、AVD の作成・複製（最大サイズの見積もりで判定）、起動（すでに超えているとき）を行いません。実行中のエミュレータが増やす分は止められないため、余裕を持たせてください。";
             wrap: word-wrap;
             font-size: 12px;
             color: Palette.foreground.with-alpha(0.7);

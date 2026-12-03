@@ -1,4 +1,5 @@
-//! User settings (`<data dir>/settings.json`) and the SDK folder size budget.
+//! User settings (`<data dir>/settings.json`) and the disk budget for the
+//! SDK and AVD folders together.
 
 use std::io;
 use std::path::Path;
@@ -9,15 +10,15 @@ const GIB: u64 = 1024 * 1024 * 1024;
 pub struct Settings {
     /// Write the tool log (`devman.log`). Off unless the user turns it on.
     pub log_enabled: bool,
-    /// Upper bound for the SDK folder in GiB; 0 = unlimited.
-    pub sdk_limit_gib: u64,
+    /// Upper bound for the SDK and AVD folders together in GiB; 0 = unlimited.
+    pub disk_limit_gib: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             log_enabled: false,
-            sdk_limit_gib: 20,
+            disk_limit_gib: 60,
         }
     }
 }
@@ -25,9 +26,9 @@ impl Default for Settings {
 impl Settings {
     pub const FILE_NAME: &'static str = "settings.json";
 
-    /// SDK size limit in bytes, `None` when unlimited.
-    pub fn sdk_limit_bytes(&self) -> Option<u64> {
-        (self.sdk_limit_gib > 0).then(|| self.sdk_limit_gib.saturating_mul(GIB))
+    /// Disk limit in bytes, `None` when unlimited.
+    pub fn disk_limit_bytes(&self) -> Option<u64> {
+        (self.disk_limit_gib > 0).then(|| self.disk_limit_gib.saturating_mul(GIB))
     }
 
     /// Parse; unknown or malformed fields fall back to their defaults.
@@ -41,17 +42,17 @@ impl Settings {
                 .get("log_enabled")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(d.log_enabled),
-            sdk_limit_gib: v
-                .get("sdk_limit_gib")
+            disk_limit_gib: v
+                .get("disk_limit_gib")
                 .and_then(|x| x.as_u64())
-                .unwrap_or(d.sdk_limit_gib),
+                .unwrap_or(d.disk_limit_gib),
         }
     }
 
     pub fn to_json(&self) -> String {
         serde_json::json!({
             "log_enabled": self.log_enabled,
-            "sdk_limit_gib": self.sdk_limit_gib,
+            "disk_limit_gib": self.disk_limit_gib,
         })
         .to_string()
     }
@@ -104,10 +105,46 @@ pub fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / GIB as f64)
 }
 
-/// Space check for one install into the SDK folder.
+/// Combined size of several folders (missing ones count as 0).
+pub fn total_size(dirs: &[&Path]) -> u64 {
+    dirs.iter().map(|d| dir_size(d)).sum()
+}
+
+/// `6G`, `512M`, `800MB`, `1024K` → bytes. A bare number is taken in `bare_unit` bytes.
+pub fn parse_size(text: &str, bare_unit: u64) -> Option<u64> {
+    let t = text.trim();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let n: u64 = t[..digits].parse().ok()?;
+    let unit = match t[digits..].trim().to_ascii_uppercase().as_str() {
+        "" => bare_unit,
+        "K" | "KB" => 1024,
+        "M" | "MB" => 1024 * 1024,
+        "G" | "GB" => GIB,
+        "T" | "TB" => GIB * 1024,
+        _ => return None,
+    };
+    n.checked_mul(unit)
+}
+
+/// Most an AVD with this `config.ini` can grow to: the data partition, the
+/// SD card and one RAM snapshot. Missing values use the emulator's defaults.
+pub fn estimate_avd_bytes(config: &std::collections::BTreeMap<String, String>) -> u64 {
+    let get = |k: &str, unit: u64, default: u64| {
+        config
+            .get(k)
+            .and_then(|v| parse_size(v, unit))
+            .unwrap_or(default)
+    };
+    let data = get("disk.dataPartition.size", 1, 6 * GIB);
+    let sdcard = get("sdcard.size", 1024 * 1024, 0);
+    let ram = get("hw.ramSize", 1024 * 1024, 2 * GIB);
+    data.saturating_add(sdcard).saturating_add(ram)
+}
+
+/// Space check for one operation that adds to the SDK / AVD folders.
 #[derive(Debug, Clone, Copy)]
 pub struct SizeBudget {
-    /// SDK folder size when the install started.
+    /// Size of the counted folders when the operation started.
     pub base: u64,
     pub limit: u64,
     download_total: u64,
@@ -115,17 +152,21 @@ pub struct SizeBudget {
 }
 
 impl SizeBudget {
-    /// `None` when unlimited. Fails at once if the folder is already at the limit.
-    pub fn start(sdk_root: &Path, limit: Option<u64>) -> io::Result<Option<Self>> {
-        let Some(limit) = limit else { return Ok(None) };
-        let base = dir_size(sdk_root);
-        let b = Self {
-            base,
+    /// Measure the folders now.
+    pub fn measure(dirs: &[&Path], limit: u64) -> Self {
+        Self {
+            base: total_size(dirs),
             limit,
             download_total: 0,
             unzip_total: 0,
-        };
-        if base >= limit {
+        }
+    }
+
+    /// `None` when unlimited. Fails at once if the folders are already at the limit.
+    pub fn start(dirs: &[&Path], limit: Option<u64>) -> io::Result<Option<Self>> {
+        let Some(limit) = limit else { return Ok(None) };
+        let b = Self::measure(dirs, limit);
+        if b.base >= limit {
             return Err(b.exceeded(0));
         }
         Ok(Some(b))
@@ -137,7 +178,7 @@ impl SizeBudget {
 
     pub fn exceeded(&self, needed: u64) -> io::Error {
         io::Error::other(format!(
-            "SDK フォルダの容量上限（{}）を超えるため中止しました（現在 {}、追加で約 {} 必要）。設定で上限を変更できます。",
+            "SDK と AVD の合計容量の上限（{}）を超えるため中止しました（現在 {}、追加で最大 {}）。設定で上限を変更するか、不要な AVD やスナップショットを削除してください。",
             gib(self.limit),
             gib(self.base),
             gib(needed)
@@ -199,17 +240,17 @@ mod tests {
     fn settings_round_trip_and_defaults() {
         let d = Settings::default();
         assert!(!d.log_enabled);
-        assert_eq!(d.sdk_limit_gib, 20);
-        assert_eq!(d.sdk_limit_bytes(), Some(20 * GIB));
+        assert_eq!(d.disk_limit_gib, 60);
+        assert_eq!(d.disk_limit_bytes(), Some(60 * GIB));
         let s = Settings {
             log_enabled: true,
-            sdk_limit_gib: 0,
+            disk_limit_gib: 0,
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
-        assert_eq!(s.sdk_limit_bytes(), None);
+        assert_eq!(s.disk_limit_bytes(), None);
         assert_eq!(Settings::from_json("not json"), d);
         assert_eq!(
-            Settings::from_json(r#"{"log_enabled":"yes","sdk_limit_gib":-1}"#),
+            Settings::from_json(r#"{"log_enabled":"yes","disk_limit_gib":-1}"#),
             d
         );
 
@@ -231,6 +272,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_sizes_and_estimates_avds() {
+        assert_eq!(parse_size("6G", 1), Some(6 * GIB));
+        assert_eq!(parse_size(" 512M ", 1), Some(512 << 20));
+        assert_eq!(parse_size("800MB", 1), Some(800 << 20));
+        assert_eq!(parse_size("2048", 1 << 20), Some(2 * GIB));
+        assert_eq!(parse_size("6442450944", 1), Some(6 * GIB));
+        assert_eq!(parse_size("6X", 1), None);
+        assert_eq!(parse_size("", 1), None);
+
+        let cfg = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            estimate_avd_bytes(&cfg(&[
+                ("disk.dataPartition.size", "6G"),
+                ("sdcard.size", "512M"),
+                ("hw.ramSize", "2048"),
+            ])),
+            6 * GIB + (512 << 20) + 2 * GIB
+        );
+        // Defaults when unset: 6 GB data, no SD card, 2 GB RAM.
+        assert_eq!(estimate_avd_bytes(&cfg(&[])), 8 * GIB);
+    }
+
+    #[test]
     fn parses_progress_totals() {
         assert_eq!(
             progress_total("x.zip [###.]  99% ( 804.0 MB/ 805.1 MB) ETA: 1s"),
@@ -247,13 +315,15 @@ mod tests {
     fn budget_stops_oversized_installs() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f"), [0u8; 100]).unwrap();
-        assert!(SizeBudget::start(dir.path(), None).unwrap().is_none());
-        assert!(SizeBudget::start(dir.path(), Some(100)).is_err());
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("g"), [0u8; 50]).unwrap();
+        let dirs = [dir.path(), other.path()];
+        assert!(SizeBudget::start(&dirs, None).unwrap().is_none());
+        assert!(SizeBudget::start(&dirs, Some(150)).is_err());
+        assert!(SizeBudget::start(&dirs[..1], Some(150)).is_ok());
 
-        let mut b = SizeBudget::start(dir.path(), Some(3 * GIB))
-            .unwrap()
-            .unwrap();
-        assert_eq!(b.remaining(), 3 * GIB - 100);
+        let mut b = SizeBudget::start(&dirs, Some(3 * GIB)).unwrap().unwrap();
+        assert_eq!(b.remaining(), 3 * GIB - 150);
         assert!(b.observe("a.zip [#]  1% ( 1.0 MB/ 1.0 GB) ETA: 9s"));
         assert!(b.observe("Unzipping a... [#]  1% ( 1.0 MB/ 1.5 GB) ETA: -----"));
         assert!(!b.observe("Unzipping a... [#]  2% ( 2.0 MB/ 2.1 GB) ETA: -----"));

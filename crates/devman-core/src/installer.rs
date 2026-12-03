@@ -287,21 +287,31 @@ pub struct SdkInstaller<'a> {
     pub http: &'a dyn Downloader,
     pub runner: &'a dyn CommandRunner,
     pub root: PathBuf,
-    /// Upper bound for the SDK folder in bytes (`None` = unlimited).
+    /// Upper bound for the SDK folder plus `also_counted` in bytes (`None` = unlimited).
     pub size_limit: Option<u64>,
+    /// Other folders that count toward `size_limit` (the AVD folder).
+    pub also_counted: Vec<PathBuf>,
+}
+
+impl SdkInstaller<'_> {
+    fn counted(&self) -> Vec<&Path> {
+        std::iter::once(self.root.as_path())
+            .chain(self.also_counted.iter().map(PathBuf::as_path))
+            .collect()
+    }
 }
 
 /// Run sdkmanager with streamed output, stopping it once the install would
-/// push the SDK folder past `limit`.
+/// push the `counted` folders past `limit`.
 pub fn run_sdkmanager_limited(
     runner: &dyn CommandRunner,
     tool: &Path,
-    sdk_root: &Path,
+    counted: &[&Path],
     args: &[String],
     limit: Option<u64>,
     on_line: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
-    let mut budget = SizeBudget::start(sdk_root, limit)?;
+    let mut budget = SizeBudget::start(counted, limit)?;
     let result = runner.run_streaming_until(tool, args, &mut |l| {
         on_line(l);
         budget.as_mut().is_none_or(|b| b.observe(l))
@@ -341,7 +351,7 @@ impl SdkInstaller<'_> {
     ) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         // The archive and its unpacked copy (roughly twice the archive) exist together.
-        if let Some(b) = SizeBudget::start(&self.root, self.size_limit)? {
+        if let Some(b) = SizeBudget::start(&self.counted(), self.size_limit)? {
             b.check(m.cmdline_tools.size.saturating_mul(3))?;
         }
         let tmp = tempfile::tempdir_in(&self.root)?;
@@ -396,7 +406,7 @@ impl SdkInstaller<'_> {
         run_sdkmanager_limited(
             self.runner,
             &self.sdkmanager(),
-            &self.root,
+            &self.counted(),
             &args,
             self.size_limit,
             on_line,
@@ -1062,6 +1072,7 @@ mod tests {
             runner: &runner,
             root: root.clone(),
             size_limit: None,
+            also_counted: vec![],
         };
         inst.install_cmdline_tools(&manifest_for(&zip), &mut |_, _| {})
             .unwrap();
@@ -1088,6 +1099,7 @@ mod tests {
             runner: &runner,
             root: root.clone(),
             size_limit: None,
+            also_counted: vec![],
         };
         let mut m = manifest_for(&zip);
         m.cmdline_tools.sha1 = "0".repeat(40);
@@ -1106,6 +1118,7 @@ mod tests {
             runner: &runner,
             root: root.clone(),
             size_limit: None,
+            also_counted: vec![],
         };
         assert!(inst
             .install_cmdline_tools(&manifest_for(&evil), &mut |_, _| {})
@@ -1128,6 +1141,7 @@ mod tests {
             runner: &runner,
             root: root.clone(),
             size_limit: None,
+            also_counted: vec![],
         };
         assert!(inst.install_cmdline_tools(&m, &mut |_, _| {}).is_err());
         // SDK folder limit.
@@ -1138,7 +1152,7 @@ mod tests {
         let e = small
             .install_cmdline_tools(&manifest_for(&zip), &mut |_, _| {})
             .unwrap_err();
-        assert!(e.to_string().contains("容量上限"));
+        assert!(e.to_string().contains("容量の上限"));
         assert!(!root.join("cmdline-tools/latest").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1171,12 +1185,12 @@ mod tests {
         let tool = Path::new("sdkmanager");
         let mut seen = 0;
         let gib = 1u64 << 30;
-        run_sdkmanager_limited(&r, tool, &root, &[], Some(3 * gib), &mut |_| seen += 1).unwrap();
+        run_sdkmanager_limited(&r, tool, &[&root], &[], Some(3 * gib), &mut |_| seen += 1).unwrap();
         assert_eq!(seen, 2);
-        let e =
-            run_sdkmanager_limited(&r, tool, &root, &[], Some(2 * gib), &mut |_| {}).unwrap_err();
-        assert!(e.to_string().contains("容量上限"));
-        run_sdkmanager_limited(&r, tool, &root, &[], None, &mut |_| {}).unwrap();
+        let e = run_sdkmanager_limited(&r, tool, &[&root], &[], Some(2 * gib), &mut |_| {})
+            .unwrap_err();
+        assert!(e.to_string().contains("容量の上限"));
+        run_sdkmanager_limited(&r, tool, &[&root], &[], None, &mut |_| {}).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
