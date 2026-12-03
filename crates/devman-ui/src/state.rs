@@ -134,6 +134,7 @@ struct WizardCtx {
     fields_pushed: bool,
     visible_defs: Vec<usize>,
     visible_images: Vec<usize>,
+    last_click: Option<(i32, std::time::Instant)>,
 }
 
 pub struct State {
@@ -559,8 +560,10 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
                 let mut s = st.borrow_mut();
                 s.images = i;
                 s.images_loaded = true;
+                s.progress.clear();
                 wizard_refresh(&mut s);
             }
+            ui.set_progress_text(ss(""));
             refresh_lists(ui, &st.borrow());
         }
         Event::Progress(l) => {
@@ -887,6 +890,15 @@ fn setup_info(st: &Shared, manifest: Option<Manifest>, jdk: Option<JdkPackage>) 
 
 // ---------------------------------------------------------------------- wizard
 
+/// The list models are rebuilt on every click, which swallows the toolkit's own
+/// double-click event, so detect it by hand: same row clicked twice quickly.
+fn double_click(last: &mut Option<(i32, std::time::Instant)>, key: i32) -> bool {
+    let now = std::time::Instant::now();
+    let hit = matches!(last, Some((k, t)) if *k == key && now.duration_since(*t) < std::time::Duration::from_millis(500));
+    *last = if hit { None } else { Some((key, now)) };
+    hit
+}
+
 fn open_wizard(_ui: &MainWindow, st: &Shared) {
     let win = WizardDialog::new().expect("dialog");
     win.set_categories(model(FormFactor::ALL.iter().map(|f| ss(f.label())).collect()));
@@ -911,10 +923,17 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
         let st = st.clone();
         win.on_select_def(move |i| {
             let mut s = st.borrow_mut();
+            let mut dbl = false;
             if let Some(w) = &mut s.wizard {
                 w.device = w.visible_defs.get(i as usize).copied();
+                dbl = double_click(&mut w.last_click, i);
             }
             wizard_refresh(&mut s);
+            let win = s.wizard.as_ref().map(|w| w.win.clone_strong());
+            drop(s);
+            if let (true, Some(win)) = (dbl, win) {
+                win.invoke_next();
+            }
         });
     }
     on!(on_image_tab_changed, |i| |w: &mut WizardCtx| {
@@ -926,10 +945,17 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
         win.on_select_image(move |i| {
             let mut s = st.borrow_mut();
             let pkg = s.wizard.as_ref().and_then(|w| w.visible_images.get(i as usize).copied()).and_then(|idx| s.images.get(idx)).map(|im| im.package.clone());
+            let mut dbl = false;
             if let Some(w) = &mut s.wizard {
                 w.image = pkg;
+                dbl = double_click(&mut w.last_click, 100000 + i);
             }
             wizard_refresh(&mut s);
+            let win = s.wizard.as_ref().map(|w| w.win.clone_strong());
+            drop(s);
+            if let (true, Some(win)) = (dbl, win) {
+                win.invoke_next();
+            }
         });
     }
     {
@@ -1020,6 +1046,7 @@ fn open_wizard(_ui: &MainWindow, st: &Shared) {
             fields_pushed: false,
             visible_defs: vec![],
             visible_images: vec![],
+            last_click: None,
         });
         wizard_refresh(&mut s);
     }
@@ -1124,6 +1151,15 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         VirtualDevice { avd: Avd::from_parts(name, std::env::temp_dir(), &BTreeMap::new(), cfg), running_serial: None }
+    }
+
+    #[test]
+    fn double_click_detection() {
+        let mut last = None;
+        assert!(!double_click(&mut last, 3));
+        assert!(double_click(&mut last, 3));
+        assert!(!double_click(&mut last, 3));
+        assert!(!double_click(&mut last, 4));
     }
 
     #[test]

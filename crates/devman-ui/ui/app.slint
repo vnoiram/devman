@@ -770,7 +770,7 @@ export component WizardDialog inherits Window {
                         Text { text: d.name; horizontal-stretch: 1; vertical-alignment: center; font-weight: d.selected ? 700 : 400; overflow: elide; }
                         Text { text: d.oem; width: 200px; vertical-alignment: center; }
                     }
-                    ta := TouchArea { clicked => { root.select-def(i); } double-clicked => { root.select-def(i); root.next(); } }
+                    ta := TouchArea { clicked => { root.select-def(i); } }
                 }
             }
         }
@@ -812,7 +812,7 @@ export component WizardDialog inherits Window {
                         Text { text: im.target; width: 180px; vertical-alignment: center; overflow: elide; }
                         Rectangle { width: 120px; }
                     }
-                    ta2 := TouchArea { clicked => { root.select-image(i); } double-clicked => { root.select-image(i); root.next(); } }
+                    ta2 := TouchArea { clicked => { root.select-image(i); } }
                     if !im.installed: Text {
                         x: parent.width - self.width - 12px;
                         y: (parent.height - self.height) / 2;
@@ -848,7 +848,7 @@ export component WizardDialog inherits Window {
             Text { text: "AVD 名に使える文字: 英数字 . _ -"; font-size: 12px; color: Palette.foreground.with-alpha(0.7); }
             Rectangle { height: 1px; background: Style.line; }
             Text {
-                text: (root.adv-open ? "▼ " : "▶ ") + "Advanced Settings（初期値入り）";
+                text: (root.adv-open ? "▼ " : "▶ ") + "Advanced Settings";
                 font-weight: 700;
                 TouchArea { clicked => { root.adv-open = !root.adv-open; } }
             }
