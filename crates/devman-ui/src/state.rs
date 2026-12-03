@@ -1934,6 +1934,11 @@ mod tests {
             !sc.win.get_sdk_accepted(),
             "SDK license must be accepted explicitly"
         );
+        // "Accept all" ticks only the components that are shown.
+        sc.win.invoke_accept_all();
+        assert!(sc.win.get_sdk_accepted());
+        assert!(!sc.win.get_jdk_accepted() && !sc.win.get_vc_accepted());
+        sc.win.set_sdk_accepted(false);
         let win = sc.win.clone_strong();
         drop(s);
 

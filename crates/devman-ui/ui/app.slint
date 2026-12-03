@@ -734,6 +734,12 @@ export component SetupDialog inherits Window {
     in-out property <bool> vc-accepted;
     callback begin();
     callback dismiss();
+    /// Tick the agreement of every component shown in this dialog.
+    public function accept-all() {
+        if (root.needs-sdk) { root.sdk-accepted = true; }
+        if (root.needs-jdk) { root.jdk-accepted = true; }
+        if (root.needs-vc) { root.vc-accepted = true; }
+    }
     function scroll-to-end() {
         logview.content-y = min(0px, logview.visible-height - logview.content-height);
         body.content-y = min(0px, body.visible-height - body.content-height);
@@ -752,10 +758,20 @@ export component SetupDialog inherits Window {
         Text { text: "セットアップ"; font-size: 18px; font-weight: 700; }
         Text { text: "インストール先: " + root.destination; wrap: word-wrap; color: Palette.foreground.with-alpha(0.7); }
         if root.loading: Text { text: "ライセンス情報を取得中…"; }
-        Text {
-            text: "各コンポーネントのライセンスに個別に同意してください。";
-            color: Palette.foreground.with-alpha(0.7);
-            wrap: word-wrap;
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "各コンポーネントのライセンスを確認し、同意してください。";
+                color: Palette.foreground.with-alpha(0.7);
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "すべてに同意";
+                enabled: root.has-info && !root.running && !root.done;
+                clicked => { root.accept-all(); }
+            }
         }
         body := ScrollView {
             vertical-stretch: 1;
