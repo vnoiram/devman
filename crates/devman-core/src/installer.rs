@@ -32,6 +32,8 @@ pub struct UreqDownloader;
 
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        // Never follow a redirect (or a URL) down to plain HTTP.
+        .https_only(true)
         .timeout_connect(std::time::Duration::from_secs(20))
         .timeout_read(std::time::Duration::from_secs(60))
         .build()
