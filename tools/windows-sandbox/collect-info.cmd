@@ -17,9 +17,7 @@ echo === devman data dir === >> %OUT%
 dir /s /b /a:d "%LOCALAPPDATA%\devman" 2>&1 | findstr /v /i "\\lib\\ \\conf\\ \\legal\\" >> %OUT%
 echo === dns / adapters === >> %OUT%
 ipconfig /all >> %OUT% 2>&1
-nslookup dl.google.com >> %OUT% 2>&1
-nslookup api.adoptium.net >> %OUT% 2>&1
-nslookup github.com >> %OUT% 2>&1
+powershell.exe -NoProfile -NonInteractive -Command "foreach ($name in 'dl.google.com','api.adoptium.net','github.com') { Write-Output $name; try { [System.Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.IPAddressToString } } catch { Write-Output $_.Exception.Message } }" >> %OUT% 2>&1
 echo === network === >> %OUT%
 curl.exe -sS -m 15 -I https://dl.google.com/android/repository/repository2-3.xml 2>&1 | findstr /i "HTTP curl" >> %OUT%
 curl.exe -sS -m 15 -I https://api.adoptium.net/v3/info/available_releases 2>&1 | findstr /i "HTTP curl" >> %OUT%
