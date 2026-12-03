@@ -54,7 +54,19 @@ impl FormFactor {
 }
 
 /// `34` → `Android 14`; unknown/codename values are returned as-is.
-pub fn android_version(api: &str) -> Option<&'static str> {
+pub fn android_version(api: &str) -> Option<String> {
+    if let Some(v) = android_version_exact(api) {
+        return Some(v.to_string());
+    }
+    // Minor SDK releases (`37.2`): name the base release and keep the SDK number.
+    let (major, minor) = api.split_once('.')?;
+    if minor.is_empty() || !minor.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    android_version_exact(major).and_then(|v| v.split(' ').next()).map(|v| format!("{v} minor release"))
+}
+
+fn android_version_exact(api: &str) -> Option<&'static str> {
     Some(match api {
         "21" => "5.0 Lollipop",
         "22" => "5.1 Lollipop",
@@ -72,6 +84,8 @@ pub fn android_version(api: &str) -> Option<&'static str> {
         "34" => "14 UpsideDownCake",
         "35" => "15 VanillaIceCream",
         "36" => "16 Baklava",
+        "36.1" => "16 QPR2",
+        "37" | "37.0" => "17 CinnamonBun",
         _ => return None,
     })
 }
@@ -471,6 +485,10 @@ mod tests {
         assert_eq!(FormFactor::classify(None, "pixel_7"), FormFactor::Phone);
         assert_eq!(api_label("34"), "API 34 (Android 14 UpsideDownCake)");
         assert_eq!(api_label("UpsideDownCake"), "API UpsideDownCake");
+        assert_eq!(api_label("37.0"), "API 37.0 (Android 17 CinnamonBun)");
+        assert_eq!(api_label("36.1"), "API 36.1 (Android 16 QPR2)");
+        assert_eq!(api_label("37.2"), "API 37.2 (Android 17 minor release)");
+        assert_eq!(api_label("99.1"), "API 99.1");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(10), "10 B");
     }

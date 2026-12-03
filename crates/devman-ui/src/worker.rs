@@ -45,6 +45,15 @@ pub enum Event {
     SetupProgress { label: String, done: u64, total: Option<u64> },
     SetupLog(String),
     SetupDone(Result<(), String>),
+    /// Popup state while a system image is downloaded and the AVD created.
+    Download { text: String, pct: Option<f32>, done: bool, error: Option<String> },
+}
+
+/// `... 42% ...` in a tool output line → 0.42.
+fn percent_of(line: &str) -> Option<f32> {
+    let end = line.find('%')?;
+    let digits: String = line[..end].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+    digits.parse::<f32>().ok().map(|p| (p / 100.0).clamp(0.0, 1.0))
 }
 
 pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
@@ -88,23 +97,40 @@ pub fn spawn(bridge: Arc<SdkBridge>, cmd: Cmd, tx: Sender<Event>) {
             }
             Cmd::CreateAvd { name, image, install_image, device, extra } => {
                 // Only the selected image is downloaded, and only when missing.
+                let dl = |text: String, pct: Option<f32>, done: bool, error: Option<String>| {
+                    if install_image {
+                        send(Event::Download { text, pct, done, error });
+                    }
+                };
                 if install_image {
-                    send(Event::Status(format!("{image} をダウンロード中…")));
-                    if let Err(e) = bridge.install_image(&image, &mut |l| send(Event::Progress(l.to_string()))) {
-                        send(Event::Error(format!("システムイメージの取得に失敗: {e}")));
+                    dl(format!("{image} をダウンロード中…"), None, false, None);
+                    if let Err(e) = bridge.install_image(&image, &mut |l| dl(l.to_string(), percent_of(l), false, None)) {
+                        let msg = format!("システムイメージの取得に失敗: {e}");
+                        dl(String::new(), None, false, Some(msg.clone()));
+                        send(Event::Error(msg));
                         return;
                     }
+                    dl("AVD を作成中…".into(), None, false, None);
                 }
                 match bridge.create_avd(&name, &image, &device) {
                 Ok(_) => {
                     // avdmanager normalizes the name; settings are applied on top.
                     let r = if extra.is_empty() { Ok(()) } else { bridge.update_avd_config(&name, &extra) };
                     match r {
-                        Ok(()) => send(Event::Status(format!("{name} を作成しました"))),
-                        Err(e) => send(Event::Error(format!("{name} は作成しましたが設定の反映に失敗: {e}"))),
+                        Ok(()) => {
+                            dl(String::new(), None, true, None);
+                            send(Event::Status(format!("{name} を作成しました")))
+                        }
+                        Err(e) => {
+                            dl(String::new(), None, true, None);
+                            send(Event::Error(format!("{name} は作成しましたが設定の反映に失敗: {e}")))
+                        }
                     }
                 }
-                Err(e) => send(Event::Error(e.to_string())),
+                Err(e) => {
+                    dl(String::new(), None, false, Some(e.to_string()));
+                    send(Event::Error(e.to_string()))
+                }
                 }
             }
             Cmd::Disconnect(s) => match bridge.disconnect(&s) {
@@ -234,4 +260,16 @@ pub fn spawn_setup(job: SetupJob, tx: Sender<Event>) {
         })();
         send(Event::SetupDone(res.map_err(|e| e.to_string())));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_of;
+
+    #[test]
+    fn parses_percent() {
+        assert_eq!(percent_of("[=====   ] 42% Downloading x"), Some(0.42));
+        assert_eq!(percent_of("100% done"), Some(1.0));
+        assert_eq!(percent_of("no number"), None);
+    }
 }

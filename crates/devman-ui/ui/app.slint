@@ -586,6 +586,33 @@ export component LogDialog inherits Window {
     }
 }
 
+export component DownloadDialog inherits Window {
+    title: "ダウンロード";
+    default-font-family: Style.font;
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 560px;
+    preferred-height: 220px;
+    in property <string> heading;
+    in property <string> text;
+    in property <float> progress: -1;
+    in property <string> error;
+    in property <bool> finished;
+    callback dismiss();
+    VerticalLayout {
+        padding: Style.pad;
+        spacing: Style.gap;
+        Text { text: root.heading; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+        if root.error == "": Text { text: root.text; overflow: elide; font-size: 12px; }
+        if root.error == "" && !root.finished: ProgressIndicator { progress: root.progress < 0 ? 0 : root.progress; indeterminate: root.progress < 0; }
+        if root.error != "": Text { text: "エラー: " + root.error; color: Style.err; wrap: word-wrap; }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            alignment: end;
+            Button { text: root.error != "" || root.finished ? "閉じる" : "バックグラウンドで続行"; clicked => { root.dismiss(); } }
+        }
+    }
+}
+
 export component SetupDialog inherits Window {
     title: "セットアップ";
     default-font-family: Style.font;

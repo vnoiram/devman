@@ -89,7 +89,7 @@ fn fields_to_map(fields: &[EditField]) -> BTreeMap<String, String> {
 
 /// `API 34 · Android 14` (compact form for table cells).
 fn api_short(api: &str) -> String {
-    match android_version(api).and_then(|v| v.split(' ').next()) {
+    match android_version(api).and_then(|v| v.split(' ').next().map(str::to_string)) {
         Some(v) => format!("API {api} · Android {v}"),
         None => format!("API {api}"),
     }
@@ -161,6 +161,7 @@ pub struct State {
     prompt: Option<PromptDialog>,
     snaps: Option<SnapCtx>,
     log: Option<LogCtx>,
+    download: Option<DownloadDialog>,
     setup: Option<SetupCtx>,
     wizard: Option<WizardCtx>,
 }
@@ -199,6 +200,7 @@ impl State {
             prompt: None,
             snaps: None,
             log: None,
+            download: None,
             setup: None,
             wizard: None,
         }
@@ -565,6 +567,38 @@ pub fn handle_event(ui: &MainWindow, st: &Shared, ev: Event) {
             }
             ui.set_progress_text(ss(""));
             refresh_lists(ui, &st.borrow());
+        }
+        Event::Download { text, pct, done, error } => {
+            let win = {
+                let mut s = st.borrow_mut();
+                if s.download.is_none() {
+                    let w = DownloadDialog::new().expect("dialog");
+                    w.set_heading(ss("システムイメージをダウンロードして AVD を作成します"));
+                    w.on_dismiss({
+                        let st = st.clone();
+                        move || {
+                            if let Some(w) = st.borrow_mut().download.take() {
+                                let _ = w.hide();
+                            }
+                        }
+                    });
+                    let _ = w.show();
+                    s.download = Some(w);
+                }
+                s.download.as_ref().map(|w| w.clone_strong())
+            };
+            if let Some(w) = win {
+                if done && error.is_none() {
+                    st.borrow_mut().download = None;
+                    let _ = w.hide();
+                } else {
+                    if !text.is_empty() {
+                        w.set_text(ss(&text));
+                    }
+                    w.set_progress(pct.unwrap_or(-1.0));
+                    w.set_error(ss(error.unwrap_or_default()));
+                }
+            }
         }
         Event::Progress(l) => {
             let mut s = st.borrow_mut();
